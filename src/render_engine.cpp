@@ -650,6 +650,30 @@ int DrawTextPage(void* graphics,
 
 }  // namespace
 
+// Heuristic: real text payloads contain almost no C0 control bytes other
+// than CR/LF/Tab/FF. Print-stream binaries (PCL/ZJS/...) that missed the
+// native-language detection are full of them; rendering such data as text
+// spews hundreds of garbage pages (one 1-page test page once turned into
+// 218), so binary content must be reported as Unknown instead.
+bool LooksLikeTextBytes(const std::vector<unsigned char>& data) {
+    if (data.empty()) {
+        return false;
+    }
+    const std::size_t sampleSize = std::min<std::size_t>(data.size(), 8192);
+    std::size_t control = 0;
+    for (std::size_t i = 0; i < sampleSize; ++i) {
+        const unsigned char byte = data[i];
+        if (byte == '\t' || byte == '\r' || byte == '\n' || byte == '\f') {
+            continue;
+        }
+        if (byte < 0x20 || byte == 0x7F) {
+            ++control;
+        }
+    }
+    // Allow at most 2% stray control bytes in the sampled prefix.
+    return control * 100 <= sampleSize * 2;
+}
+
 RenderJobKind DetectRenderJobKind(const std::vector<unsigned char>& data) {
     if (data.empty()) {
         return RenderJobKind::Unknown;
@@ -677,6 +701,11 @@ RenderJobKind DetectRenderJobKind(const std::vector<unsigned char>& data) {
     }
     if (data.size() >= 4 && data[0] == 'P' && data[1] == 'K') {
         return RenderJobKind::Xps;
+    }
+    // Only genuine text falls through to the text renderer; binary print
+    // streams are reported as Unknown so AUTO passes them through raw.
+    if (!LooksLikeTextBytes(data)) {
+        return RenderJobKind::Unknown;
     }
     return RenderJobKind::Text;
 }
@@ -1022,6 +1051,11 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
 
     GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
     ::EndDocPrinter(printerHandle);
+    // Delete the GDI+ Graphics object BEFORE shutting down GDI+. The ScopedGdi
+    // destructor would otherwise run after GdiplusShutdown and call
+    // GdipDeleteGraphics into a shut-down flat API (access violation
+    // 0xC0000005 on every completed render job).
+    graphics.Reset(nullptr);
     GdiPlusFlat::GetApi().shutdown(gdiplusToken);
     ::DeleteDC(printerDc);
     ::ClosePrinter(printerHandle);

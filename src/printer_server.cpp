@@ -1071,9 +1071,14 @@ std::wstring PrinterServer::ResolveEffectiveMode(const std::wstring& printerName
         case RenderJobKind::Image:
             return L"render";
         case RenderJobKind::Text:
+            return L"render";
         case RenderJobKind::Unknown:
         default:
-            return L"render";
+            // Unrecognised binary (e.g. a host-based driver stream that missed
+            // the native-language heuristics) must never be rendered as text:
+            // one test page once exploded into 218 garbage pages. Pass it
+            // through to the printer verbatim instead.
+            return L"raw";
     }
 }
 
@@ -1995,8 +2000,10 @@ function Get-PrintingAdminScript($scriptName) {
     }
     return $null
 }
-$targetHost = $hostName
-try { [System.Net.Dns]::GetHostAddresses($hostName) | Out-Null } catch { $targetHost = $hostIp }
+# Always connect via the numeric IPv4 address. Resolving the server hostname
+# on the client can yield an unreachable IPv6 link-local address first, which
+# makes the port monitor fail every job silently (server sees no connection).
+$targetHost = $hostIp
 function Get-InstalledPrinterPort($targetPortName) {
     if (Test-Command 'Get-PrinterPort') {
         return Get-PrinterPort -Name $targetPortName -ErrorAction SilentlyContinue
