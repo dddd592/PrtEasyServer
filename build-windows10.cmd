@@ -40,7 +40,7 @@ if errorlevel 1 goto :failed
 
 REM Post-build sanity check: verify the produced EXE is really x64 (PE machine
 REM 0x8664). Guards against a 32-bit toolchain slipping through the env check.
-powershell -NoProfile -Command "$fs=[IO.File]::OpenRead('build\PrtEasyServer-Custom.exe'); $br=New-Object IO.BinaryReader($fs); $fs.Seek(0x3C,'Begin')|Out-Null; $off=$br.ReadInt32(); $fs.Seek($off+4,'Begin')|Out-Null; $m=$br.ReadUInt16(); $fs.Close(); exit ($m -eq 0x8664 ? 0 : 1)"
+powershell -NoProfile -Command "$fs=[IO.File]::OpenRead('build\PrtEasyServer-Custom.exe'); $br=New-Object IO.BinaryReader($fs); $fs.Seek(0x3C,'Begin')|Out-Null; $off=$br.ReadInt32(); $fs.Seek($off+4,'Begin')|Out-Null; $m=$br.ReadUInt16(); $fs.Close(); exit [int]($m -ne 0x8664)"
 if errorlevel 1 (
   echo ERROR: the produced EXE is 32-bit. This build environment targets x86.
   echo Delete build\PrtEasyServer-Custom.exe, open "x64 Native Tools Command Prompt for VS 2022" and rebuild.
