@@ -344,13 +344,20 @@ bool QuerySupportedPaperIds(const std::wstring& printerName, HANDLE printerHandl
                              std::vector<DWORD>* ids) {
     ids->clear();
 
-    DEVMODEW current{};
-    current.dmSize = sizeof(DEVMODEW);
-    const LONG required = ::DocumentPropertiesW(nullptr, printerHandle,
-                                                 const_cast<LPWSTR>(printerName.c_str()),
-                                                 &current, nullptr, DM_OUT_BUFFER);
-    if (required == IDOK) {
-        ids->push_back(static_cast<DWORD>(current.dmPaperSize));
+    // The output buffer must be sized for the driver's private bytes too
+    // (dmDriverExtra); a bare DEVMODEW would be a stack overflow when the
+    // driver keeps private data. Query the required size first.
+    const LONG devModeSize = ::DocumentPropertiesW(nullptr, printerHandle,
+                                                    const_cast<LPWSTR>(printerName.c_str()),
+                                                    nullptr, nullptr, 0);
+    if (devModeSize > 0) {
+        std::vector<BYTE> buffer(static_cast<std::size_t>(devModeSize), 0);
+        DEVMODEW* current = reinterpret_cast<DEVMODEW*>(buffer.data());
+        if (::DocumentPropertiesW(nullptr, printerHandle,
+                                  const_cast<LPWSTR>(printerName.c_str()),
+                                  current, nullptr, DM_OUT_BUFFER) == IDOK) {
+            ids->push_back(static_cast<DWORD>(current->dmPaperSize));
+        }
     }
 
     const DWORD commonSizes[] = {DMPAPER_LETTER, DMPAPER_LEGAL, DMPAPER_EXECUTIVE,
@@ -874,7 +881,6 @@ bool QueryPrinterPaperSizes(const std::wstring& printerName,
     if (size > 0) {
         std::vector<BYTE> buffer(static_cast<std::size_t>(size));
         DEVMODEW* mode = reinterpret_cast<DEVMODEW*>(buffer.data());
-        mode->dmSize = static_cast<WORD>(size);
         if (::DocumentPropertiesW(nullptr, printerHandle,
                                   const_cast<LPWSTR>(printerName.c_str()),
                                   mode, nullptr, DM_OUT_BUFFER) == IDOK) {
@@ -926,7 +932,11 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     if (required > 0) {
         devModeBuffer.assign(static_cast<std::size_t>(required), 0);
         DEVMODEW* mode = reinterpret_cast<DEVMODEW*>(devModeBuffer.data());
-        mode->dmSize = static_cast<WORD>(required);
+        // DocumentPropertiesW(DM_OUT_BUFFER) already sets dmSize to the public
+        // structure size and dmDriverExtra to the private tail. Overwriting
+        // dmSize with the full buffer length misrepresents the layout: drivers
+        // whose dmDriverExtra is non-zero (e.g. HP M125-M126 PCLmS) then fail
+        // during rendering with E_FAIL and spool empty jobs.
         if (::DocumentPropertiesW(nullptr, printerHandle,
                                   const_cast<LPWSTR>(printerName.c_str()),
                                   mode, nullptr, DM_OUT_BUFFER) == IDOK) {
