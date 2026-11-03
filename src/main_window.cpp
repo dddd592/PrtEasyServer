@@ -1290,6 +1290,10 @@ void MainWindow::OnAddOrUpdatePrinter() {
     }
 
     ResetPrinterEditor();
+    // Persist and apply immediately: while the server is running OnSaveConfig
+    // restarts it, so a freshly added/edited printer shows on the web page and
+    // starts listening without a manual stop/start cycle.
+    OnSaveConfig();
 }
 
 void MainWindow::OnRemovePrinter() {
@@ -1304,6 +1308,9 @@ void MainWindow::OnRemovePrinter() {
     ResetPrinterEditor();
     const std::wstring pattern = localizer_.Get(L"log_removed_printer");
     AppendLog(FormatString(pattern.c_str(), removedPrinterName.c_str()));
+    // Persist and apply immediately (see OnAddOrUpdatePrinter): removal takes
+    // effect on the running server without a manual stop/start cycle.
+    OnSaveConfig();
 }
 
 void MainWindow::OnSaveConfig() {
