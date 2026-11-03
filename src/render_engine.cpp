@@ -407,6 +407,76 @@ ScopedGdi<BitmapDeleter> LoadBitmapFromBytes(const std::vector<unsigned char>& d
 //
 // The page is either an encoded image file or an already rasterised buffer
 // with the pixels stored top-down in 32bpp BGRA order.
+// Diagnostic dump: writes the rasterised page buffer as a BMP into %TEMP%
+// and logs pixel statistics. A blank-page report can then be attributed:
+// a blank dump means the rasteriser produced nothing visible, a dump with
+// content means the loss happens in the GDI-to-driver stage.
+void DumpRasterDiagnostics(const RenderPage& page, const PageGeometry& geometry) {
+    if (!page.hasRawPixels || page.pixelWidth <= 0 || page.pixelHeight <= 0) {
+        return;
+    }
+    const int stride = page.pixelWidth * 4;
+    const DWORD pixelBytes = static_cast<DWORD>(stride) * static_cast<DWORD>(page.pixelHeight);
+    if (page.rawPixels.size() < static_cast<std::size_t>(pixelBytes)) {
+        return;
+    }
+
+    // Statistics: non-white and opaque pixel counts tell whether the raster
+    // carries visible content at all.
+    std::size_t nonWhite = 0;
+    std::size_t opaque = 0;
+    const unsigned char* pixels = page.rawPixels.data();
+    const std::size_t total = page.rawPixels.size() / 4;
+    for (std::size_t i = 0; i < total; ++i) {
+        const unsigned char* p = pixels + i * 4;
+        if (p[0] != 255 || p[1] != 255 || p[2] != 255) ++nonWhite;
+        if (p[3] != 0) ++opaque;
+    }
+    TraceStep(FormatString(L"[render-diag] raster %ux%u nonWhite=%u/%u opaque=%u/%u",
+                           static_cast<unsigned>(page.pixelWidth),
+                           static_cast<unsigned>(page.pixelHeight),
+                           static_cast<unsigned>(nonWhite),
+                           static_cast<unsigned>(total),
+                           static_cast<unsigned>(opaque),
+                           static_cast<unsigned>(total)).c_str());
+    TraceStep(FormatString(L"[render-diag] geometry dpi=%.0fx%.0f origin=%.0f,%.0f size=%.0fx%.0f",
+                           geometry.dpiX, geometry.dpiY, geometry.originX, geometry.originY,
+                           geometry.width, geometry.height).c_str());
+
+    wchar_t tempPath[MAX_PATH] = {};
+    const DWORD len = ::GetEnvironmentVariableW(L"TEMP", tempPath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return;
+    }
+    const std::wstring path = std::wstring(tempPath) + L"\\PrtEasyServer_render_dump.bmp";
+
+    BITMAPFILEHEADER fileHeader{};
+    BITMAPINFOHEADER infoHeader{};
+    fileHeader.bfType = 0x4D42;  // "BM"
+    fileHeader.bfSize = static_cast<DWORD>(sizeof(fileHeader) + sizeof(infoHeader)) + pixelBytes;
+    fileHeader.bfOffBits = sizeof(fileHeader) + sizeof(infoHeader);
+    infoHeader.biSize = sizeof(infoHeader);
+    infoHeader.biWidth = page.pixelWidth;
+    // Positive biHeight: PDFium rows are stored bottom-up, matching the BMP
+    // convention, so the buffer can be written verbatim.
+    infoHeader.biHeight = page.pixelHeight;
+    infoHeader.biPlanes = 1;
+    infoHeader.biBitCount = 32;
+    infoHeader.biCompression = BI_RGB;
+
+    HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD written = 0;
+    ::WriteFile(file, &fileHeader, sizeof(fileHeader), &written, nullptr);
+    ::WriteFile(file, &infoHeader, sizeof(infoHeader), &written, nullptr);
+    ::WriteFile(file, page.rawPixels.data(), pixelBytes, &written, nullptr);
+    ::CloseHandle(file);
+    TraceStep(FormatString(L"[render-diag] raster dump saved: %s", path.c_str()).c_str());
+}
+
 bool DrawImagePage(void* graphics,
                    const RenderPage& page,
                    const RenderJobOptions& options,
@@ -431,6 +501,7 @@ bool DrawImagePage(void* graphics,
         //
         // With a negative stride the buffer pointer has to address the first
         // row of the image, which is the last row in storage order.
+        DumpRasterDiagnostics(page, geometry);
         void* rawBitmap = nullptr;
         unsigned char* pixelBuffer = const_cast<unsigned char*>(page.rawPixels.data());
         unsigned char* topDownStart = pixelBuffer +
