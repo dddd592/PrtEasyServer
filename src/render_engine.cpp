@@ -980,23 +980,27 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     }
     TraceStep(L"[render-trace] GDI+ started");
 
-    DOC_INFO_1W docInfo{};
-    docInfo.pDocName = const_cast<LPWSTR>(L"PrtEasyServer Render Job");
-    docInfo.pDatatype = nullptr;
-
-    const DWORD jobId = ::StartDocPrinterW(printerHandle, 1, reinterpret_cast<LPBYTE>(&docInfo));
-    if (jobId == 0) {
+    // Standard GDI printing sequence: StartDoc/StartPage/EndPage/EndDoc on the
+    // printer DC. The previous hybrid (StartDocPrinterW on the handle plus
+    // spooler page markers while drawing on the DC) only worked with drivers
+    // tolerant of drawing outside GDI page boundaries (HP P1106); drivers such
+    // as the HP M125-M126 PCLmS discarded every drawing call, spooled zero
+    // bytes and failed with E_FAIL (0x80004005).
+    DOCINFOW gdiDocInfo{};
+    gdiDocInfo.cbSize = sizeof(DOCINFOW);
+    gdiDocInfo.lpszDocName = const_cast<LPWSTR>(L"PrtEasyServer Render Job");
+    if (::StartDocW(printerDc, &gdiDocInfo) <= 0) {
         GdiPlusFlat::GetApi().shutdown(gdiplusToken);
         ::DeleteDC(printerDc);
         ::ClosePrinter(printerHandle);
-        result.errorText = L"StartDocPrinter failed: " + FormatLastErrorMessage();
+        result.errorText = L"StartDoc failed: " + FormatLastErrorMessage();
         return result;
     }
     TraceStep(L"[render-trace] doc started");
 
     void* rawGraphics = nullptr;
     if (GdiPlusFlat::GetApi().createFromHDC(printerDc, &rawGraphics) != GdiPlusFlat::kStatusOk || rawGraphics == nullptr) {
-        ::EndDocPrinter(printerHandle);
+        ::AbortDoc(printerDc);
         GdiPlusFlat::GetApi().shutdown(gdiplusToken);
         ::DeleteDC(printerDc);
         ::ClosePrinter(printerHandle);
@@ -1019,9 +1023,9 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
         TraceStep(page.isImage ? L"[render-trace] drawing image page"
                                : L"[render-trace] drawing text page");
         if (page.isImage) {
-            if (!::StartPagePrinter(printerHandle)) {
+            if (::StartPage(printerDc) <= 0) {
                 failed = true;
-                failure = L"StartPagePrinter failed: " + FormatLastErrorMessage();
+                failure = L"StartPage failed: " + FormatLastErrorMessage();
                 break;
             }
             GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
@@ -1031,19 +1035,19 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
                 break;
             }
             GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
-            ::EndPagePrinter(printerHandle);
+            ::EndPage(printerDc);
             ++pageCount;
         } else {
             bool pageStarted = false;
             const int drawn = DrawTextPage(
                 graphics.Get(), TrimTrailingNewlines(page.text), options, geometry,
                 [&]() {
-                    ::StartPagePrinter(printerHandle);
+                    ::StartPage(printerDc);
                     pageStarted = true;
                 },
                 [&]() {
                     GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
-                    ::EndPagePrinter(printerHandle);
+                    ::EndPage(printerDc);
                     pageStarted = false;
                 });
             if (drawn <= 0) {
@@ -1053,14 +1057,20 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
             }
             if (pageStarted) {
                 GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
-                ::EndPagePrinter(printerHandle);
+                ::EndPage(printerDc);
             }
             pageCount += drawn;
         }
     }
 
     GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
-    ::EndDocPrinter(printerHandle);
+    // Commit or cancel the document on the DC. AbortDoc discards everything
+    // spooled so a failed render never sends a half-drawn page.
+    if (failed) {
+        ::AbortDoc(printerDc);
+    } else {
+        ::EndDoc(printerDc);
+    }
     // Delete the GDI+ Graphics object BEFORE shutting down GDI+. The ScopedGdi
     // destructor would otherwise run after GdiplusShutdown and call
     // GdipDeleteGraphics into a shut-down flat API (access violation
