@@ -204,7 +204,18 @@ bool EnsurePdfiumLoaded(std::wstring* status) {
 
     gModule = ::LoadLibraryW(libraryPath.c_str());
     if (gModule == nullptr) {
-        gStatus = L"pdfium.dll could not be loaded: " + DescribeLastError();
+        // Error 193 (ERROR_BAD_EXE_FORMAT): the DLL architecture does not
+        // match the executable (e.g. a 32-bit pdfium.dll next to an x64 EXE).
+        // Surface a targeted hint; this is by far the most common deployment
+        // mistake for the optional PDF renderer.
+        const DWORD loadError = ::GetLastError();
+        if (loadError == 193) {
+            gStatus = L"pdfium.dll could not be loaded: the file has the wrong "
+                      L"architecture (likely 32-bit). Replace it with the 64-bit "
+                      L"(x64) pdfium.dll shipped in third_party\\pdfium\\.";
+        } else {
+            gStatus = L"pdfium.dll could not be loaded: " + DescribeLastError();
+        }
         if (status) *status = gStatus;
         return false;
     }
