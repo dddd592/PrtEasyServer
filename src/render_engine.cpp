@@ -571,7 +571,8 @@ bool DrawImagePage(void* graphics,
 }
 
 // Draws one text page, wrapping and paginating as needed.
-int DrawTextPage(void* graphics,
+int DrawTextPage(void* measureGraphics,
+                 void** pageGraphics,
                  const std::wstring& text,
                  const RenderJobOptions& options,
                  const PageGeometry& geometry,
@@ -617,14 +618,17 @@ int DrawTextPage(void* graphics,
     ScopedGdi<BrushDeleter> brush(rawBrush);
 
     // Line height is derived from the font metrics of the printer device.
+    // Measurement uses a stable context; the drawing Graphics is created fresh
+    // by the beginPage callback AFTER StartPage (StartPage resets the DC state,
+    // so a Graphics created earlier draws blank on strict drivers).
     float emHeight = 0.0f;
-    GdiPlusFlat::GetApi().getFontHeight(font.Get(), graphics, &emHeight);
+    GdiPlusFlat::GetApi().getFontHeight(font.Get(), measureGraphics, &emHeight);
     if (emHeight <= 0.0f) {
         emHeight = fontSizePixels;
     }
     const float lineHeight = std::max(1.0f, emHeight * 1.2f);
 
-    std::vector<std::wstring> lines = WrapTextLines(graphics, font.Get(), format.Get(), text, usableWidth);
+    std::vector<std::wstring> lines = WrapTextLines(measureGraphics, font.Get(), format.Get(), text, usableWidth);
     int pageCount = 0;
     float y = geometry.originY + margin;
     bool pageOpen = false;
@@ -643,7 +647,7 @@ int DrawTextPage(void* graphics,
             y = geometry.originY + margin;
         }
         float target[4] = {geometry.originX + margin, y, usableWidth, lineHeight};
-        GdiPlusFlat::GetApi().drawString(graphics, line.c_str(), -1, font.Get(),
+        GdiPlusFlat::GetApi().drawString(*pageGraphics, line.c_str(), -1, font.Get(),
                                          target, format.Get(), brush.Get());
         y += lineHeight;
     }
@@ -998,8 +1002,12 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     }
     TraceStep(L"[render-trace] doc started");
 
-    void* rawGraphics = nullptr;
-    if (GdiPlusFlat::GetApi().createFromHDC(printerDc, &rawGraphics) != GdiPlusFlat::kStatusOk || rawGraphics == nullptr) {
+    // A GDI+ Graphics must be created AFTER StartPage: StartPage resets the DC
+    // state, so a Graphics created earlier draws blank pages on drivers that
+    // honour the reset (HP M125-M126 PCLmS). Use one long-lived context for
+    // text measurement and a fresh Graphics per page for drawing.
+    void* rawMeasure = nullptr;
+    if (GdiPlusFlat::GetApi().createFromHDC(printerDc, &rawMeasure) != GdiPlusFlat::kStatusOk || rawMeasure == nullptr) {
         ::AbortDoc(printerDc);
         GdiPlusFlat::GetApi().shutdown(gdiplusToken);
         ::DeleteDC(printerDc);
@@ -1007,13 +1015,23 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
         result.errorText = L"A GDI+ graphics context could not be created for the printer.";
         return result;
     }
-    ScopedGdi<GraphicsDeleter> graphics(rawGraphics);
-    GdiPlusFlat::GetApi().setTextRenderingHint(graphics.Get(), GdiPlusFlat::kTextRenderingHintAntiAliasGridFit);
-    GdiPlusFlat::GetApi().setSmoothingMode(graphics.Get(), GdiPlusFlat::kSmoothingModeHighQuality);
+    ScopedGdi<GraphicsDeleter> measureGraphics(rawMeasure);
     TraceStep(L"[render-trace] graphics created");
 
     const PageGeometry geometry = QueryPageGeometry(printerDc);
     TraceStep(L"[render-trace] geometry queried");
+
+    // Creates a drawing Graphics for the current page state. Call only after
+    // StartPage; returns null on failure.
+    auto createPageGraphics = [&printerDc]() -> void* {
+        void* raw = nullptr;
+        if (GdiPlusFlat::GetApi().createFromHDC(printerDc, &raw) != GdiPlusFlat::kStatusOk || raw == nullptr) {
+            return nullptr;
+        }
+        GdiPlusFlat::GetApi().setTextRenderingHint(raw, GdiPlusFlat::kTextRenderingHintAntiAliasGridFit);
+        GdiPlusFlat::GetApi().setSmoothingMode(raw, GdiPlusFlat::kSmoothingModeHighQuality);
+        return raw;
+    };
 
     int pageCount = 0;
     bool failed = false;
@@ -1028,42 +1046,59 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
                 failure = L"StartPage failed: " + FormatLastErrorMessage();
                 break;
             }
-            GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
-            if (!DrawImagePage(graphics.Get(), page, options, geometry)) {
+            void* rawPage = createPageGraphics();
+            if (rawPage == nullptr) {
+                failed = true;
+                failure = L"A GDI+ graphics context could not be created for the page.";
+                break;
+            }
+            ScopedGdi<GraphicsDeleter> pageGraphics(rawPage);
+            if (!DrawImagePage(pageGraphics.Get(), page, options, geometry)) {
                 failed = true;
                 failure = L"The image payload could not be decoded for rendering.";
                 break;
             }
-            GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
+            GdiPlusFlat::GetApi().flush(pageGraphics.Get(), GdiPlusFlat::kFlushIntentionSync);
+            pageGraphics.Reset(nullptr);
             ::EndPage(printerDc);
             ++pageCount;
         } else {
             bool pageStarted = false;
+            void* pageGraphics = nullptr;
             const int drawn = DrawTextPage(
-                graphics.Get(), TrimTrailingNewlines(page.text), options, geometry,
+                measureGraphics.Get(), &pageGraphics, TrimTrailingNewlines(page.text), options, geometry,
                 [&]() {
                     ::StartPage(printerDc);
+                    pageGraphics = createPageGraphics();
                     pageStarted = true;
                 },
                 [&]() {
-                    GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
+                    if (pageGraphics != nullptr) {
+                        GdiPlusFlat::GetApi().flush(pageGraphics, GdiPlusFlat::kFlushIntentionSync);
+                        GraphicsDeleter{}(pageGraphics);
+                        pageGraphics = nullptr;
+                    }
                     ::EndPage(printerDc);
                     pageStarted = false;
                 });
+            if (pageGraphics != nullptr) {
+                // Page was opened but not closed by DrawTextPage; destroy the
+                // Graphics before closing the page below.
+                GraphicsDeleter{}(pageGraphics);
+                pageGraphics = nullptr;
+            }
             if (drawn <= 0) {
                 failed = true;
                 failure = L"The text payload could not be rendered.";
                 break;
             }
             if (pageStarted) {
-                GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
                 ::EndPage(printerDc);
             }
             pageCount += drawn;
         }
     }
 
-    GdiPlusFlat::GetApi().flush(graphics.Get(), GdiPlusFlat::kFlushIntentionSync);
     // Commit or cancel the document on the DC. AbortDoc discards everything
     // spooled so a failed render never sends a half-drawn page.
     if (failed) {
@@ -1071,11 +1106,6 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     } else {
         ::EndDoc(printerDc);
     }
-    // Delete the GDI+ Graphics object BEFORE shutting down GDI+. The ScopedGdi
-    // destructor would otherwise run after GdiplusShutdown and call
-    // GdipDeleteGraphics into a shut-down flat API (access violation
-    // 0xC0000005 on every completed render job).
-    graphics.Reset(nullptr);
     GdiPlusFlat::GetApi().shutdown(gdiplusToken);
     ::DeleteDC(printerDc);
     ::ClosePrinter(printerHandle);
