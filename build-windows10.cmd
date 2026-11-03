@@ -9,6 +9,15 @@ if errorlevel 1 (
   echo Open "x64 Native Tools Command Prompt for VS 2022" and run this script again.
   exit /b 2
 )
+REM The x64 Native Tools prompt sets VSCMD_ARG_TGT_ARCH=x64. If the developer
+REM opened an x86 prompt instead, cl.exe is found but produces a 32-bit EXE
+REM that cannot load the 64-bit pdfium.dll. Fail fast with a clear message.
+if defined VSCMD_ARG_TGT_ARCH if /I not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
+  echo ERROR: this prompt targets %VSCMD_ARG_TGT_ARCH%, but the project must be built as x64.
+  echo A 32-bit EXE cannot load the 64-bit pdfium.dll used for PDF printing.
+  echo Open "x64 Native Tools Command Prompt for VS 2022" and run this script again.
+  exit /b 4
+)
 where rc.exe >nul 2>nul
 if errorlevel 1 (
   echo ERROR: rc.exe was not found. Install the Windows 10/11 SDK in Visual Studio Installer.
@@ -29,8 +38,17 @@ cl.exe /nologo /std:c++17 /EHsc /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN
   /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT Comctl32.lib Comdlg32.lib Advapi32.lib User32.lib Gdi32.lib Gdiplus.lib Shell32.lib Shlwapi.lib Winspool.lib Ws2_32.lib Iphlpapi.lib Ole32.lib XpsPrint.lib
 if errorlevel 1 goto :failed
 
+REM Post-build sanity check: verify the produced EXE is really x64 (PE machine
+REM 0x8664). Guards against a 32-bit toolchain slipping through the env check.
+powershell -NoProfile -Command "$fs=[IO.File]::OpenRead('build\PrtEasyServer-Custom.exe'); $br=New-Object IO.BinaryReader($fs); $fs.Seek(0x3C,'Begin')|Out-Null; $off=$br.ReadInt32(); $fs.Seek($off+4,'Begin')|Out-Null; $m=$br.ReadUInt16(); $fs.Close(); exit ($m -eq 0x8664 ? 0 : 1)"
+if errorlevel 1 (
+  echo ERROR: the produced EXE is 32-bit. This build environment targets x86.
+  echo Delete build\PrtEasyServer-Custom.exe, open "x64 Native Tools Command Prompt for VS 2022" and rebuild.
+  exit /b 5
+)
+
 echo.
-echo Build succeeded: build\PrtEasyServer-Custom.exe
+echo Build succeeded: build\PrtEasyServer-Custom.exe (x64)
 echo The application creates its built-in language files and logs folder beside the EXE on first run.
 echo.
 echo PDF support is optional. To rasterise PDF documents, install PDFium:
