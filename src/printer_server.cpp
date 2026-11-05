@@ -1400,6 +1400,45 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_in&
         return;
     }
 
+    // Keep a copy of every received job for offline diagnosis (page-break
+    // interpretation, raster quality, language detection). Render issues have
+    // repeatedly required the exact payload to reproduce, so it is archived
+    // before anything else can touch it. Files larger than 16 MiB are
+    // truncated to the first 16 MiB, which is enough for stream analysis.
+    {
+        wchar_t tempRoot[MAX_PATH] = {};
+        if (::GetEnvironmentVariableW(L"TEMP", tempRoot, MAX_PATH) > 0) {
+            const std::wstring archiveDir =
+                std::wstring(tempRoot) + L"\\PrtEasyServer_jobs";
+            ::CreateDirectoryW(archiveDir.c_str(), nullptr);
+            SYSTEMTIME st{};
+            ::GetLocalTime(&st);
+            std::wstring safeName = printer.printerName;
+            for (wchar_t& ch : safeName) {
+                if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+                    ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|') {
+                    ch = L'_';
+                }
+            }
+            std::wstring archivePath = archiveDir + L"\\job_" +
+                FormatString(L"%04u%02u%02u_%02u%02u%02u_%s_%u.prn",
+                             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                             safeName.c_str(), printer.port);
+            const std::size_t kMaxDumpBytes = 16ULL * 1024ULL * 1024ULL;
+            const std::size_t dumpBytes = std::min(data.size(), kMaxDumpBytes);
+            HANDLE archive = ::CreateFileW(archivePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (archive != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                ::WriteFile(archive, data.data(), static_cast<DWORD>(dumpBytes), &written, nullptr);
+                ::CloseHandle(archive);
+                Log(FormatString(L"Received job archived for diagnosis: %s (%u of %u bytes).",
+                                 archivePath.c_str(), static_cast<unsigned>(dumpBytes),
+                                 static_cast<unsigned>(data.size())));
+            }
+        }
+    }
+
     const bool autoMode = (ToLowerCopy(printer.mode) == L"auto");
     const std::wstring effectiveMode = autoMode ? ResolveEffectiveMode(printer.printerName, data) : printer.mode;
 
