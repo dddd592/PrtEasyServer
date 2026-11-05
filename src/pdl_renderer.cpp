@@ -8,6 +8,16 @@
 
 namespace {
 
+// Details of the most recent rasterisation on this thread, surfaced through
+// GetLastPdlDiagnostics() so the caller can log what the engine actually did
+// (engine path, exit code, elapsed time, page counts).
+thread_local std::wstring g_lastDiagnostics;
+
+void AppendDiag(const std::wstring& text) {
+    if (!g_lastDiagnostics.empty()) g_lastDiagnostics += L"; ";
+    g_lastDiagnostics += text;
+}
+
 // ---------------------------------------------------------------------------
 // Engine discovery
 // ---------------------------------------------------------------------------
@@ -321,6 +331,23 @@ bool ParseBmp24File(const std::wstring& path, RenderPage* page,
     return true;
 }
 
+// True when the sampled pixels are uniformly white. PCL streams frequently
+// end with a trailing form feed plus a reset (ESC E), which makes the
+// interpreters emit one or two empty trailing sheets; they carry no content
+// and would only waste paper.
+bool PageLooksBlank(const RenderPage& page) {
+    const std::size_t total = static_cast<std::size_t>(page.pixelWidth) *
+                              static_cast<std::size_t>(page.pixelHeight);
+    if (page.rawPixels.size() < total * 4) return false;
+    const unsigned char* px = page.rawPixels.data();
+    for (std::size_t i = 0; i < total; i += 16) {  // every 16th pixel
+        if (px[i * 4 + 0] < 250 || px[i * 4 + 1] < 250 || px[i * 4 + 2] < 250) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -359,9 +386,13 @@ bool RasterizePdlPages(const std::vector<unsigned char>& data,
     }
 
     EngineCandidate engine;
+    g_lastDiagnostics.clear();
     if (!PickEngine(data, &engine, errorText)) {
+        AppendDiag(L"no usable engine for this payload");
         return false;
     }
+    AppendDiag(L"engine=" + engine.exePath);
+    const ULONGLONG startedAt = ::GetTickCount64();
 
     // Per-job scratch directory under %TEMP%.
     wchar_t tempRoot[MAX_PATH] = {};
@@ -406,6 +437,8 @@ bool RasterizePdlPages(const std::vector<unsigned char>& data,
     std::wstring runError;
     const bool ranOk = RunEngine(engine.exePath, arguments, jobDir, 5 * 60 * 1000,
                                  &exitCode, &logText, &runError);
+    AppendDiag(L"exit=" + std::to_wstring(ranOk ? static_cast<long long>(exitCode) : -1) +
+               L", elapsedMs=" + std::to_wstring(::GetTickCount64() - startedAt));
 
     // Collect the rendered pages even after a non-zero exit: some jobs render
     // complete pages before tripping over trailing garbage.
@@ -421,11 +454,15 @@ bool RasterizePdlPages(const std::vector<unsigned char>& data,
         }
     }
     std::sort(pageFiles.begin(), pageFiles.end());
+    AppendDiag(L"bmpFiles=" + std::to_wstring(pageFiles.size()));
 
     bool ok = ranOk && !pageFiles.empty();
     if (ok) {
         pages->clear();
-        pages->reserve(pageFiles.size());
+        std::vector<RenderPage> parsed;
+        parsed.reserve(pageFiles.size());
+        int blankCount = 0;
+        bool allBlank = true;
         for (const std::wstring& file : pageFiles) {
             RenderPage page;
             std::wstring parseError;
@@ -434,11 +471,32 @@ bool RasterizePdlPages(const std::vector<unsigned char>& data,
                 if (errorText) *errorText = parseError;
                 break;
             }
-            pages->push_back(std::move(page));
+            const bool blank = PageLooksBlank(page);
+            if (!blank) allBlank = false;
+            parsed.push_back(std::move(page));
+            if (blank) ++blankCount;
         }
-        if (ok && pages->empty()) {
-            ok = false;
-            if (errorText) *errorText = L"The GhostPDL engine produced no pages.";
+        if (ok) {
+            // Drop trailing blank sheets unless the engine produced nothing
+            // but blanks (then something is wrong with the invocation).
+            if (!allBlank) {
+                std::vector<RenderPage> keep;
+                keep.reserve(parsed.size());
+                for (RenderPage& page : parsed) {
+                    if (!PageLooksBlank(page)) keep.push_back(std::move(page));
+                }
+                parsed = std::move(keep);
+            }
+            *pages = std::move(parsed);
+            AppendDiag(L"pages=" + std::to_wstring(pages->size()) +
+                       L", blankSkipped=" + std::to_wstring(allBlank ? 0 : blankCount));
+            if (pages->empty()) {
+                ok = false;
+                if (errorText) {
+                    *errorText = L"The GhostPDL engine produced only blank pages "
+                                 L"(" + std::to_wstring(blankCount) + L"). " + logText;
+                }
+            }
         }
     } else if (!ranOk) {
         if (errorText) *errorText = runError;
@@ -455,4 +513,8 @@ bool RasterizePdlPages(const std::vector<unsigned char>& data,
     ::RemoveDirectoryW(jobDir.c_str());
 
     return ok;
+}
+
+std::wstring GetLastPdlDiagnostics() {
+    return g_lastDiagnostics;
 }

@@ -1193,6 +1193,7 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
             std::wstring pdlError;
             std::vector<RenderPage> pdlPages;
             if (!RasterizePdlPages(data, 300, &pdlPages, &pdlError)) {
+                Log(GetLastPdlDiagnostics());
                 Log(L"GhostPDL rasterisation failed: " + pdlError +
                     L" Falling back to the RAW path.");
                 std::wstring rawError;
@@ -1205,8 +1206,9 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
                 }
                 return false;
             }
-            Log(FormatString(L"PDL document rasterised into %u page(s) with GhostPDL.",
-                             static_cast<unsigned int>(pdlPages.size())));
+            Log(FormatString(L"PDL document rasterised into %u page(s) with GhostPDL. [%s]",
+                             static_cast<unsigned int>(pdlPages.size()),
+                             GetLastPdlDiagnostics().c_str()));
             pages = std::move(pdlPages);
         } else {
             Log(L"Payload is a native printer language (PCL/PostScript) and the GhostPDL "

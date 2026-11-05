@@ -37,3 +37,7 @@ bool RasterizePdlPages(const std::vector<unsigned char>& data,
                        int dpi,
                        std::vector<RenderPage>* pages,
                        std::wstring* errorText);
+
+// Details about the most recent RasterizePdlPages call on this thread
+// (engine path, exit code, elapsed time, page counts) for log output.
+std::wstring GetLastPdlDiagnostics();
