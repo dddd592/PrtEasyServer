@@ -79,7 +79,16 @@ std::wstring GetExeDirectory() {
 }
 
 void CollectCandidates(std::vector<EngineCandidate>* found) {
-    ScanDirectory(GetExeDirectory() + L"\\third_party\\ghostpdl", 0, found);
+    // The engine directory sits either next to the EXE (portable layout) or
+    // one level up (build layout: build\PrtEasyServer.exe inside a project
+    // root that also holds third_party\).
+    const std::wstring exeDir = GetExeDirectory();
+    ScanDirectory(exeDir + L"\\third_party\\ghostpdl", 0, found);
+    wchar_t canonical[MAX_PATH] = {};
+    const std::wstring parentRoot = exeDir + L"\\..\\third_party\\ghostpdl";
+    if (::GetFullPathNameW(parentRoot.c_str(), MAX_PATH, canonical, nullptr) != 0) {
+        ScanDirectory(canonical, 0, found);
+    }
 
     // Also honour tools installed system-wide and reachable through PATH.
     static const wchar_t* kPathNames[] = {
@@ -97,6 +106,13 @@ void CollectCandidates(std::vector<EngineCandidate>* found) {
               [](const EngineCandidate& a, const EngineCandidate& b) {
                   return a.priority < b.priority;
               });
+    // The same engine can be reachable through several roots (EXE-side,
+    // project root, PATH); drop the duplicate paths so logs stay clean.
+    found->erase(std::unique(found->begin(), found->end(),
+                             [](const EngineCandidate& a, const EngineCandidate& b) {
+                                 return _wcsicmp(a.exePath.c_str(), b.exePath.c_str()) == 0;
+                             }),
+                 found->end());
 }
 
 bool PayloadNeedsPcl(const std::vector<unsigned char>& data) {
@@ -129,9 +145,20 @@ bool PickEngine(const std::vector<unsigned char>& data, EngineCandidate* chosen,
     }
 
     if (errorText) {
-        *errorText = L"No GhostPDL/Ghostscript engine found for this payload. "
-                     L"Install gpdl.exe, gpcl6win64.exe or gswin64c.exe into "
-                     L"third_party\\ghostpdl\\ or onto PATH.";
+        *errorText = L"No GhostPDL/Ghostscript engine found for this payload"
+                     + (needPcl ? std::wstring(L" (needs PCL)") : std::wstring())
+                     + (needPs ? std::wstring(L" (needs PostScript)") : std::wstring())
+                     + L". Install gpdl.exe, gpcl6win64.exe or gswin64c.exe into "
+                       L"third_party\\ghostpdl\\ or onto PATH.";
+        if (!found.empty()) {
+            std::wstring foundList = L" Engines found:";
+            for (const EngineCandidate& candidate : found) {
+                foundList += L" " + candidate.exePath;
+                if (candidate.handlesPcl) foundList += L" [PCL]";
+                if (candidate.handlesPostScript) foundList += L" [PS]";
+            }
+            *errorText += foundList;
+        }
     }
     return false;
 }
