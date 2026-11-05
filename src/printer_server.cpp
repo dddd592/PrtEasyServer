@@ -4,6 +4,7 @@
 #include "print_api.h"
 #include "pdf_renderer.h"
 #include "pdl_renderer.h"
+#include "label_encoder.h"
 #include "mdns_broadcaster.h"
 #include "lpd_server.h"
 #include "driver_probe.h"
@@ -73,6 +74,10 @@ bool LooksLikeXpsPackage(const std::vector<unsigned char>& data) {
 // diverted to the RAW path before any rendering happens.
 bool LooksLikeNativePrintLanguage(const std::vector<unsigned char>& data) {
     if (data.size() < 2) return false;
+
+    // ZPL label streams (^XA start format) are native to Zebra-family
+    // firmware and must be forwarded verbatim.
+    if (data[0] == '^') return true;
 
     // PCL / PJL: a job that opens with the Universal Exit Language marker
     // (ESC %-) or any of the common PCL command introducers after ESC.
@@ -365,6 +370,12 @@ std::string DetectRawDataDescription(const std::vector<unsigned char>& data) {
 
     if (data.size() >= 4 && data[0] == '%' && data[1] == '!' && data[2] == 'P' && data[3] == 'S') {
         return "PostScript";
+    }
+    if (data.size() >= 3 && data[0] == '^' && data[1] == 'X' && data[2] == 'A') {
+        return "ZPL (Zebra label)";
+    }
+    if (LooksLikeEscPosPayload(data)) {
+        return "ESC/POS (receipt/label)";
     }
     if (data.size() >= 2 && data[0] == 0x1B && data[1] == 0x25) {
         // ZjStream jobs open with the same PJL Universal Exit Language marker
@@ -1290,6 +1301,51 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
         if (kind == RenderJobKind::Pdf) {
             Log(FormatString(L"PDF document rasterised into %u page(s) with PDFium.",
                              static_cast<unsigned int>(pages.size())));
+        }
+    }
+
+    // Label printer queues bypass the GDI path entirely: the rasterised
+    // pages are encoded into the printer's own command language (ESC/POS or
+    // ZPL, following the LPrint encoders) and sent verbatim. Encoding
+    // failures fall through to the GDI render path below.
+    {
+        std::wstring labelDriverName;
+        {
+            std::lock_guard<std::mutex> lock(driverMutex_);
+            auto it = driverProfiles_.find(printerName);
+            if (it != driverProfiles_.end()) {
+                labelDriverName = it->second.driverName;
+            }
+        }
+        const LabelLanguage labelLanguage = DetectLabelLanguage(printerName, labelDriverName);
+        if (labelLanguage != LabelLanguage::None) {
+            std::vector<unsigned char> labelStream;
+            std::wstring encodeError;
+            bool encodedAll = true;
+            for (const RenderPage& page : pages) {
+                std::vector<unsigned char> encoded;
+                if (!EncodeLabelPage(labelLanguage, page, 8, &encoded, &encodeError)) {
+                    Log(FormatString(L"Label encoding skipped a page (%s); falling back to the GDI render path.",
+                                     encodeError.c_str()));
+                    encodedAll = false;
+                    break;
+                }
+                labelStream.insert(labelStream.end(), encoded.begin(), encoded.end());
+            }
+            if (encodedAll) {
+                Log(FormatString(L"Encoded %u page(s) as %s for label printer %s (%u bytes).",
+                                 static_cast<unsigned int>(pages.size()),
+                                 labelLanguage == LabelLanguage::Zpl ? L"ZPL" : L"ESC/POS",
+                                 printerName.c_str(),
+                                 static_cast<unsigned int>(labelStream.size())));
+                if (PrintRaw(labelStream, printerName, L"raw")) {
+                    return true;
+                }
+                if (errorText) {
+                    *errorText = L"The label commands were generated but the spooler rejected them.";
+                }
+                return false;
+            }
         }
     }
 
