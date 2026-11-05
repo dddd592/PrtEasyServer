@@ -880,44 +880,72 @@ bool PrinterServer::Start() {
         }
         newListeners.clear();
     };
-    for (const PrinterConfigEntry& printer : printers) {
+    // CreateRawListener builds one listening socket for a printer port.
+    // family AF_INET binds 0.0.0.0 (all IPv4); AF_INET6 binds :: with
+    // IPV6_V6ONLY so the two sockets never conflict and together accept
+    // every address the clients may resolve the server hostname to.
+    const auto createRawListener = [&](int family, PrinterConfigEntry printerEntry,
+                                       std::vector<std::unique_ptr<ListenerContext>>& out) -> bool {
         std::unique_ptr<ListenerContext> listener(new ListenerContext());
-        listener->printer = printer;
-        listener->socketHandle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        listener->printer = printerEntry;
+        listener->socketHandle = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
         if (listener->socketHandle == INVALID_SOCKET) {
-            Log(UiText(L"Failed to create RAW listener socket.",
-                       L"建立 RAW 監聽 socket 失敗。"));
-            cleanupNewListeners();
             return false;
         }
-
         BOOL reuse = TRUE;
         ::setsockopt(listener->socketHandle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        addr.sin_port = htons(static_cast<u_short>(printer.port));
-
-        if (::bind(listener->socketHandle, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            Log(FormatString(UiText(L"Failed to bind RAW port %d: %s",
-                                    L"綁定 RAW 連接埠 %d 失敗: %s").c_str(),
-                             printer.port, FormatLastErrorMessage().c_str()));
+        if (family == AF_INET6) {
+            DWORD v6only = 1;
+            ::setsockopt(listener->socketHandle, IPPROTO_IPV6, IPV6_V6ONLY,
+                         reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+        }
+        sockaddr_storage addr{};
+        int addrLen = 0;
+        if (family == AF_INET6) {
+            sockaddr_in6* v6 = reinterpret_cast<sockaddr_in6*>(&addr);
+            v6->sin6_family = AF_INET6;
+            v6->sin6_addr = in6addr_any;
+            v6->sin6_port = htons(static_cast<u_short>(printerEntry.port));
+            addrLen = sizeof(sockaddr_in6);
+        } else {
+            sockaddr_in* v4 = reinterpret_cast<sockaddr_in*>(&addr);
+            v4->sin_family = AF_INET;
+            v4->sin_addr.s_addr = htonl(INADDR_ANY);
+            v4->sin_port = htons(static_cast<u_short>(printerEntry.port));
+            addrLen = sizeof(sockaddr_in);
+        }
+        if (::bind(listener->socketHandle, reinterpret_cast<sockaddr*>(&addr), addrLen) != 0) {
             ::closesocket(listener->socketHandle);
-            cleanupNewListeners();
             return false;
         }
-
         if (::listen(listener->socketHandle, SOMAXCONN) != 0) {
-            Log(FormatString(UiText(L"Failed to listen on RAW port %d.",
-                                    L"無法在 RAW 連接埠 %d 上開始監聽。").c_str(),
-                             printer.port));
             ::closesocket(listener->socketHandle);
+            return false;
+        }
+        out.push_back(std::move(listener));
+        return true;
+    };
+
+    for (const PrinterConfigEntry& printer : printers) {
+        if (!createRawListener(AF_INET, printer, newListeners)) {
+            Log(UiText(L"Failed to bind RAW port (IPv4).",
+                       L"綁定 RAW 連接埠（IPv4）失敗。"));
             cleanupNewListeners();
             return false;
         }
-
-        newListeners.push_back(std::move(listener));
+        // IPv6 listener is opportunistic: machines without IPv6 (or with it
+        // disabled) keep working over IPv4 only. It exists so that clients
+        // resolving the server hostname to an AAAA record (which used to
+        // make the port monitor silently fail) can connect as well.
+        if (createRawListener(AF_INET6, printer, newListeners)) {
+            Log(FormatString(UiText(L"Listening on RAW %d (IPv6) for printer: %s",
+                                    L"已開始監聽 RAW %d（IPv6），印表機: %s").c_str(),
+                             printer.port, printer.printerName.c_str()));
+        } else {
+            Log(FormatString(UiText(L"IPv6 RAW listener unavailable on port %d; IPv4 still active.",
+                                    L"連接埠 %d 的 IPv6 RAW 監聽不可用，IPv4 繼續服務。").c_str(),
+                             printer.port));
+        }
     }
 
     listeners_ = std::move(newListeners);
@@ -1371,7 +1399,7 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
 
 void PrinterServer::RawAcceptLoop(ListenerContext* listener) {
     while (!stopRequested_) {
-        sockaddr_in clientAddr{};
+        sockaddr_storage clientAddr{};
         int clientLen = sizeof(clientAddr);
         SOCKET clientSocket = ::accept(listener->socketHandle, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
         if (clientSocket == INVALID_SOCKET) {
@@ -1422,13 +1450,19 @@ void PrinterServer::HandleRawClientSehRun(RawClientJob* job) {
 }
 #endif
 
-void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_in& clientAddress,
+void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_storage& clientAddress,
                                          const PrinterConfigEntry& printer) {
     // This runs on a detached thread: an unhandled exception here would call
     // std::terminate and take the whole server down. Everything is guarded.
     try {
     char addressBuffer[64] = {};
-    ::InetNtopA(AF_INET, &clientAddress.sin_addr, addressBuffer, sizeof(addressBuffer));
+    if (clientAddress.ss_family == AF_INET6) {
+        const sockaddr_in6* v6 = reinterpret_cast<const sockaddr_in6*>(&clientAddress);
+        ::InetNtopA(AF_INET6, &v6->sin6_addr, addressBuffer, sizeof(addressBuffer));
+    } else {
+        const sockaddr_in* v4 = reinterpret_cast<const sockaddr_in*>(&clientAddress);
+        ::InetNtopA(AF_INET, &v4->sin_addr, addressBuffer, sizeof(addressBuffer));
+    }
     const std::wstring clientLabel = Utf8ToWide(addressBuffer);
     Log(FormatString(UiText(L"Client connected: %s -> %s:%d",
                             L"\u7528\u6236\u7aef\u5df2\u9023\u7dda\uff1a%s -> %s:%d").c_str(),
@@ -2138,10 +2172,29 @@ function Get-PrintingAdminScript($scriptName) {
     }
     return $null
 }
-# Always connect via the numeric IPv4 address. Resolving the server hostname
-# on the client can yield an unreachable IPv6 link-local address first, which
-# makes the port monitor fail every job silently (server sees no connection).
-$targetHost = $hostIp
+# Prefer the server computer name so the connection survives DHCP address
+# changes on the server. The server listens on both IPv4 and IPv6, so whichever
+# address the port monitor resolves the name to can connect. If the name is
+# unreachable from this client (DNS/mDNS miss, name change), fall back to the
+# numeric IPv4 address captured when the installer was generated.
+function Test-ServerReachable($candidateHost, $candidatePort) {
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $client.Connect($candidateHost, [int]$candidatePort)
+        return [bool]$client.Connected
+    } catch {
+        return $false
+    } finally {
+        if ($client) { $client.Close() }
+    }
+}
+$targetHost = $hostName
+if (-not (Test-ServerReachable $targetHost $portNumber)) {
+    if (Test-ServerReachable $hostIp $portNumber) {
+        $targetHost = $hostIp
+    }
+}
 function Get-InstalledPrinterPort($targetPortName) {
     if (Test-Command 'Get-PrinterPort') {
         return Get-PrinterPort -Name $targetPortName -ErrorAction SilentlyContinue

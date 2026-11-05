@@ -30,7 +30,9 @@ struct WebPrinterEntry {
 // functions whose frames require object unwinding).
 struct RawClientJob {
     SOCKET clientSocket = INVALID_SOCKET;
-    sockaddr_in clientAddress{};
+    // sockaddr_storage: the server now listens on both IPv4 and IPv6, so an
+    // accepted peer may be either family.
+    sockaddr_storage clientAddress{};
     PrinterConfigEntry printer;
 };
 
@@ -92,7 +94,7 @@ private:
     // MSVC-only SEH frame. Must not construct any object with a destructor
     // (C2712): the inner call therefore takes const references.
     void HandleRawClientSehRun(RawClientJob* job);
-    void HandleRawClientInner(SOCKET clientSocket, const sockaddr_in& clientAddress,
+    void HandleRawClientInner(SOCKET clientSocket, const sockaddr_storage& clientAddress,
                               const PrinterConfigEntry& printer);
     bool PrintRaw(const std::vector<unsigned char>& data, const std::wstring& printerName, const std::wstring& mode) const;
     bool PrintRendered(const std::vector<unsigned char>& data,
