@@ -331,21 +331,25 @@ bool ParseBmp24File(const std::wstring& path, RenderPage* page,
     return true;
 }
 
-// True when the sampled pixels are uniformly white. PCL streams frequently
+// True when the page carries no meaningful content. PCL streams frequently
 // end with a trailing form feed plus a reset (ESC E), which makes the
-// interpreters emit one or two empty trailing sheets; they carry no content
-// and would only waste paper.
+// interpreters emit trailing sheets that are either fully white or carry
+// only a stray speck (a handful of anti-aliased pixels); they would only
+// waste paper. A real page has a far denser ink coverage, so a sampled
+// count threshold separates the two reliably.
 bool PageLooksBlank(const RenderPage& page) {
     const std::size_t total = static_cast<std::size_t>(page.pixelWidth) *
                               static_cast<std::size_t>(page.pixelHeight);
     if (page.rawPixels.size() < total * 4) return false;
     const unsigned char* px = page.rawPixels.data();
+    std::size_t nonWhite = 0;
     for (std::size_t i = 0; i < total; i += 16) {  // every 16th pixel
         if (px[i * 4 + 0] < 250 || px[i * 4 + 1] < 250 || px[i * 4 + 2] < 250) {
-            return false;
+            ++nonWhite;
         }
     }
-    return true;
+    // 256 samples of a 1/16 grid ≈ 4096 real pixels ≈ 0.05% coverage.
+    return nonWhite < 256;
 }
 
 }  // namespace

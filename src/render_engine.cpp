@@ -448,10 +448,25 @@ void DumpRasterDiagnostics(const RenderPage& page, const PageGeometry& geometry)
                            static_cast<unsigned>(total),
                            static_cast<unsigned>(opaque),
                            static_cast<unsigned>(total)).c_str());
-    TraceStep(FormatString(L"[render-diag] geometry dpi=%.0fx%.0f origin=%.0f,%.0f size=%.0fx%.0f phys=%.0fx%.0f",
-                           geometry.dpiX, geometry.dpiY, geometry.originX, geometry.originY,
-                           geometry.width, geometry.height,
-                           geometry.physicalWidth, geometry.physicalHeight).c_str());
+
+    // Per-page noise control: the 25 MB dump and the (identical) geometry
+    // line are only produced on the first page of the process and on fully
+    // blank pages (the abnormal case the dump was introduced for). Writing
+    // a dump for every page of a large job floods %TEMP% and slows the
+    // render loop to about a page per second.
+    static bool firstPageDumped = false;
+    const bool noteworthyPage = !firstPageDumped || nonWhite == 0;
+    if (noteworthyPage) {
+        TraceStep(FormatString(L"[render-diag] geometry dpi=%.0fx%.0f origin=%.0f,%.0f size=%.0fx%.0f phys=%.0fx%.0f",
+                               geometry.dpiX, geometry.dpiY, geometry.originX, geometry.originY,
+                               geometry.width, geometry.height,
+                               geometry.physicalWidth, geometry.physicalHeight).c_str());
+    }
+
+    if (!noteworthyPage) {
+        return;
+    }
+    firstPageDumped = true;
 
     wchar_t tempPath[MAX_PATH] = {};
     const DWORD len = ::GetEnvironmentVariableW(L"TEMP", tempPath, MAX_PATH);
