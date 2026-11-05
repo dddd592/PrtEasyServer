@@ -1042,19 +1042,6 @@ std::wstring PrinterServer::GetWebUrl() const {
 }
 
 std::wstring PrinterServer::ResolveEffectiveMode(const std::wstring& printerName, const std::vector<unsigned char>& data) const {
-    // 1. A native page-description language (PCL/PJL/PostScript) used to be
-    //    forwarded verbatim via RAW only. With the optional GhostPDL engine
-    //    installed the server can rasterise the stream itself, so the render
-    //    path also works for queues whose firmware would reject the job
-    //    (host-based drivers such as the HP M125-M126 PCLmS). Without the
-    //    tool the crash-proof RAW forwarding stays in place.
-    if (LooksLikeNativePrintLanguage(data)) {
-        if (IsPdlToolAvailable()) {
-            return L"render";
-        }
-        return L"raw";
-    }
-
     DriverProfile profile;
     {
         std::lock_guard<std::mutex> lock(driverMutex_);
@@ -1062,6 +1049,21 @@ std::wstring PrinterServer::ResolveEffectiveMode(const std::wstring& printerName
         if (it != driverProfiles_.end()) {
             profile = it->second;
         }
+    }
+
+    // 1. A native page-description language (PCL/PJL/PostScript) is forwarded
+    //    verbatim via RAW whenever the queue can plausibly consume it. RAW
+    //    keeps the payload's own paper-size, form and tray selections intact;
+    //    rasterising throws them away (a 49 KB waybill job once rasterised
+    //    into 98 Letter sheets that jammed the queue waiting for a custom
+    //    sheet). Only a host-based queue — whose firmware cannot interpret
+    //    the stream at all — benefits from the optional GhostPDL engine.
+    if (LooksLikeNativePrintLanguage(data)) {
+        const bool hostBasedQueue = profile.driverInstalled && profile.isHostBased;
+        if (hostBasedQueue && IsPdlToolAvailable()) {
+            return L"render";
+        }
+        return L"raw";
     }
 
     const RenderJobKind kind = DetectRenderJobKind(data);

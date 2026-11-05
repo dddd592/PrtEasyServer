@@ -72,11 +72,15 @@ bool ProbeDriverProfile(const std::wstring& printerName, DriverProfile* out, std
     if (profile.driverInstalled) {
         const std::wstring name = profile.driverName;
         profile.isPostScript = ContainsCaseInsensitive(name, L"postscript");
-        profile.isPcl = ContainsCaseInsensitive(name, L"pcl");
+        // "PCLm/PCLmS" in a driver name denotes a host-based raster driver
+        // (PCLm is an image format, not the PCL5/PCL6 page language), so it
+        // must not mark the queue as PCL-capable.
+        const bool pclmRasterDriver = ContainsCaseInsensitive(name, L"pclm");
+        profile.isPcl = ContainsCaseInsensitive(name, L"pcl") && !pclmRasterDriver;
         profile.isXpsCapable = ContainsCaseInsensitive(name, L"xps") ||
                                ContainsCaseInsensitive(name, L"class driver");
         // Host-based: driver present but exposes no page-description language.
-        profile.isHostBased = (profile.emfCompliant == 0) &&
+        profile.isHostBased = (profile.emfCompliant == 0 || pclmRasterDriver) &&
                               !profile.isPostScript && !profile.isPcl && !profile.isXpsCapable;
     }
 
