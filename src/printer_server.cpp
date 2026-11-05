@@ -367,6 +367,17 @@ std::string DetectRawDataDescription(const std::vector<unsigned char>& data) {
         return "PostScript";
     }
     if (data.size() >= 2 && data[0] == 0x1B && data[1] == 0x25) {
+        // ZjStream jobs open with the same PJL Universal Exit Language marker
+        // as PCL jobs (the client's ZJS driver wraps the stream in @PJL), but
+        // announce themselves via LANGUAGEHINT=ZJS or the JZJZ chunk magic.
+        // They are host-based raster streams, not PCL, and must never be
+        // routed to a PCL interpreter.
+        const std::size_t headerLength = (std::min)(data.size(), static_cast<std::size_t>(4096));
+        const std::string header(data.begin(), data.begin() + headerLength);
+        if (header.find("LANGUAGEHINT=ZJS") != std::string::npos ||
+            header.find("JZJZ") != std::string::npos) {
+            return "ZjStream (ZJS) host-based raster";
+        }
         return "PCL/PJL (ESC%-prefix heuristic)";
     }
     if (data[0] == 0x1B) {
