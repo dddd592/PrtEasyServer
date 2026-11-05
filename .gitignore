@@ -39,3 +39,6 @@ mdns_listen.py
 lpd_test.py
 test_api.pdf
 build_once.cmd
+
+# Optional external rasteriser engines (fetched via tools/fetch_ghostpdl.sh)
+third_party/ghostpdl/

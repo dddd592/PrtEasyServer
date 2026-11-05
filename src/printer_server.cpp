@@ -3,6 +3,7 @@
 #include "localization.h"
 #include "print_api.h"
 #include "pdf_renderer.h"
+#include "pdl_renderer.h"
 #include "mdns_broadcaster.h"
 #include "lpd_server.h"
 #include "driver_probe.h"
@@ -1041,11 +1042,16 @@ std::wstring PrinterServer::GetWebUrl() const {
 }
 
 std::wstring PrinterServer::ResolveEffectiveMode(const std::wstring& printerName, const std::vector<unsigned char>& data) const {
-    // 1. A native page-description language (PCL/PJL/PostScript/ZPL/ESC-POS)
-    //    is always forwarded verbatim via RAW. This is the crash-proof path and
-    //    is independent of the installed driver (a "host-based" label on the
-    //    driver does NOT mean the firmware rejects PCL, as the P1106 proved).
+    // 1. A native page-description language (PCL/PJL/PostScript) used to be
+    //    forwarded verbatim via RAW only. With the optional GhostPDL engine
+    //    installed the server can rasterise the stream itself, so the render
+    //    path also works for queues whose firmware would reject the job
+    //    (host-based drivers such as the HP M125-M126 PCLmS). Without the
+    //    tool the crash-proof RAW forwarding stays in place.
     if (LooksLikeNativePrintLanguage(data)) {
+        if (IsPdlToolAvailable()) {
+            return L"render";
+        }
         return L"raw";
     }
 
@@ -1176,78 +1182,100 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
                                   const RenderJobOptions& options,
                                   std::wstring* errorText) const {
     // A native page-description language (PCL/PJL or PostScript) cannot be
-    // rasterised by the server. The server has to forward it to the printer
-    // verbatim. Routing such binary through the text/image renderer paints
-    // nonsense and can crash GDI+, so divert to the RAW path, which is how
-    // these printers are meant to be driven.
-    if (LooksLikeNativePrintLanguage(data)) {
-        Log(L"Payload is a native printer language (PCL/PostScript); "
-            L"forwarding verbatim through the RAW path instead of rendering.");
-        std::wstring rawError;
-        if (PrintRaw(data, printerName, L"raw")) {
-            return true;
-        }
-        if (errorText) {
-            *errorText = L"The job is a native printer language but the spooler "
-                         L"rejected it verbatim: " + rawError;
-        }
-        return false;
-    }
-
-    const RenderJobKind kind = DetectRenderJobKind(data);
-
-    if (kind == RenderJobKind::Xps) {
-        // XPS packages already have a first-class path through the Windows
-        // XPS Print API, which handles them better than a raster round trip.
-        std::wstring xpsError;
-        if (PrintXpsDocument(data, printerName, &xpsError)) {
-            Log(FormatString(L"XPS package submitted through the XPS Print API to %s.",
-                             printerName.c_str()));
-            return true;
-        }
-        if (errorText) {
-            *errorText = L"XPS submission failed and the payload cannot be rasterised: " + xpsError;
-        }
-        return false;
-    }
-
-    if (kind == RenderJobKind::Pdf && !IsPdfRendererAvailable()) {
-        // Without PDFium the document cannot be rasterised. It is still
-        // forwarded to the spooler unchanged, which works on queues whose
-        // driver accepts PDF directly.
-        Log(GetPdfRendererStatus());
-        std::wstring rawError;
-        if (PrintRaw(data, printerName, L"raw")) {
-            return true;
-        }
-        if (errorText) {
-            *errorText = L"The PDF could not be rasterised because PDFium is not available, "
-                         L"and the spooler did not accept the document either: " + rawError;
-        }
-        return false;
-    }
-
+    // rasterised by the server's own renderers. With the optional GhostPDL
+    // engine installed the payload is rasterised into pages here; otherwise
+    // it is forwarded verbatim to the printer through the RAW path.
     std::vector<RenderPage> pages;
-    std::wstring splitError;
-    bool splitOk = false;
-    try {
-        splitOk = SplitRenderPages(data, kind, &pages, &splitError);
-    } catch (const std::bad_alloc&) {
-        splitError = L"The server ran out of memory while preparing the job for rendering. "
-                     L"The document may be too large to rasterise.";
-        splitOk = false;
-    } catch (const std::exception& error) {
-        splitError = L"The job could not be prepared for rendering: " + Utf8ToWide(error.what());
-        splitOk = false;
-    }
-    if (!splitOk) {
-        if (errorText) *errorText = splitError;
-        return false;
-    }
+    if (LooksLikeNativePrintLanguage(data)) {
+        if (IsPdlToolAvailable()) {
+            Log(L"PCL/PostScript payload detected; rasterising with the GhostPDL engine.");
+            Log(GetPdlToolStatus());
+            std::wstring pdlError;
+            std::vector<RenderPage> pdlPages;
+            if (!RasterizePdlPages(data, 300, &pdlPages, &pdlError)) {
+                Log(L"GhostPDL rasterisation failed: " + pdlError +
+                    L" Falling back to the RAW path.");
+                std::wstring rawError;
+                if (PrintRaw(data, printerName, L"raw")) {
+                    return true;
+                }
+                if (errorText) {
+                    *errorText = L"GhostPDL rasterisation failed (" + pdlError +
+                                 L") and the spooler rejected the job verbatim: " + rawError;
+                }
+                return false;
+            }
+            Log(FormatString(L"PDL document rasterised into %u page(s) with GhostPDL.",
+                             static_cast<unsigned int>(pdlPages.size())));
+            pages = std::move(pdlPages);
+        } else {
+            Log(L"Payload is a native printer language (PCL/PostScript) and the GhostPDL "
+                L"engine is not installed; forwarding verbatim through the RAW path.");
+            std::wstring rawError;
+            if (PrintRaw(data, printerName, L"raw")) {
+                return true;
+            }
+            if (errorText) {
+                *errorText = L"The job is a native printer language but the spooler "
+                             L"rejected it verbatim: " + rawError;
+            }
+            return false;
+        }
+    } else {
+        const RenderJobKind kind = DetectRenderJobKind(data);
 
-    if (kind == RenderJobKind::Pdf) {
-        Log(FormatString(L"PDF document rasterised into %u page(s) with PDFium.",
-                         static_cast<unsigned int>(pages.size())));
+        if (kind == RenderJobKind::Xps) {
+            // XPS packages already have a first-class path through the Windows
+            // XPS Print API, which handles them better than a raster round trip.
+            std::wstring xpsError;
+            if (PrintXpsDocument(data, printerName, &xpsError)) {
+                Log(FormatString(L"XPS package submitted through the XPS Print API to %s.",
+                                 printerName.c_str()));
+                return true;
+            }
+            if (errorText) {
+                *errorText = L"XPS submission failed and the payload cannot be rasterised: " + xpsError;
+            }
+            return false;
+        }
+
+        if (kind == RenderJobKind::Pdf && !IsPdfRendererAvailable()) {
+            // Without PDFium the document cannot be rasterised. It is still
+            // forwarded to the spooler unchanged, which works on queues whose
+            // driver accepts PDF directly.
+            Log(GetPdfRendererStatus());
+            std::wstring rawError;
+            if (PrintRaw(data, printerName, L"raw")) {
+                return true;
+            }
+            if (errorText) {
+                *errorText = L"The PDF could not be rasterised because PDFium is not available, "
+                             L"and the spooler did not accept the document either: " + rawError;
+            }
+            return false;
+        }
+
+        std::wstring splitError;
+        bool splitOk = false;
+        try {
+            splitOk = SplitRenderPages(data, kind, &pages, &splitError);
+        } catch (const std::bad_alloc&) {
+            splitError = L"The server ran out of memory while preparing the job for rendering. "
+                         L"The document may be too large to rasterise.";
+            splitOk = false;
+        } catch (const std::exception& error) {
+            splitError = L"The job could not be prepared for rendering: " + Utf8ToWide(error.what());
+            splitOk = false;
+        }
+        if (!splitOk) {
+            if (errorText) *errorText = splitError;
+            return false;
+        }
+
+        if (kind == RenderJobKind::Pdf) {
+            Log(FormatString(L"PDF document rasterised into %u page(s) with PDFium.",
+                             static_cast<unsigned int>(pages.size())));
+        }
     }
 
     RenderResult result;

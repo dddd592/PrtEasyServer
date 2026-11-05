@@ -306,6 +306,10 @@ struct PageGeometry {
     float originY = 0.0f;
     float width = 0.0f;
     float height = 0.0f;
+    // Physical sheet size in device units (PHYSICALWIDTH/HEIGHT). Zero when
+    // the driver does not report it.
+    float physicalWidth = 0.0f;
+    float physicalHeight = 0.0f;
 };
 
 PageGeometry QueryPageGeometry(HDC printerDc) {
@@ -330,6 +334,11 @@ PageGeometry QueryPageGeometry(HDC printerDc) {
     if (geometry.height <= 0.0f) {
         geometry.height = static_cast<float>(vertical);
     }
+
+    const int physicalWidth = ::GetDeviceCaps(printerDc, PHYSICALWIDTH);
+    const int physicalHeight = ::GetDeviceCaps(printerDc, PHYSICALHEIGHT);
+    geometry.physicalWidth = physicalWidth > 0 ? static_cast<float>(physicalWidth) : 0.0f;
+    geometry.physicalHeight = physicalHeight > 0 ? static_cast<float>(physicalHeight) : 0.0f;
     return geometry;
 }
 
@@ -439,9 +448,10 @@ void DumpRasterDiagnostics(const RenderPage& page, const PageGeometry& geometry)
                            static_cast<unsigned>(total),
                            static_cast<unsigned>(opaque),
                            static_cast<unsigned>(total)).c_str());
-    TraceStep(FormatString(L"[render-diag] geometry dpi=%.0fx%.0f origin=%.0f,%.0f size=%.0fx%.0f",
+    TraceStep(FormatString(L"[render-diag] geometry dpi=%.0fx%.0f origin=%.0f,%.0f size=%.0fx%.0f phys=%.0fx%.0f",
                            geometry.dpiX, geometry.dpiY, geometry.originX, geometry.originY,
-                           geometry.width, geometry.height).c_str());
+                           geometry.width, geometry.height,
+                           geometry.physicalWidth, geometry.physicalHeight).c_str());
 
     wchar_t tempPath[MAX_PATH] = {};
     const DWORD len = ::GetEnvironmentVariableW(L"TEMP", tempPath, MAX_PATH);
@@ -457,9 +467,11 @@ void DumpRasterDiagnostics(const RenderPage& page, const PageGeometry& geometry)
     fileHeader.bfOffBits = sizeof(fileHeader) + sizeof(infoHeader);
     infoHeader.biSize = sizeof(infoHeader);
     infoHeader.biWidth = page.pixelWidth;
-    // Positive biHeight: PDFium rows are stored bottom-up, matching the BMP
-    // convention, so the buffer can be written verbatim.
-    infoHeader.biHeight = page.pixelHeight;
+    // Negative biHeight marks a top-down BMP. PDFium hands over rows in
+    // top-down order (verified via dump pixel analysis: content sits in the
+    // first storage rows of a page), so the buffer can be written verbatim
+    // and the dump displays right side up.
+    infoHeader.biHeight = -page.pixelHeight;
     infoHeader.biPlanes = 1;
     infoHeader.biBitCount = 32;
     infoHeader.biCompression = BI_RGB;
@@ -477,7 +489,59 @@ void DumpRasterDiagnostics(const RenderPage& page, const PageGeometry& geometry)
     TraceStep(FormatString(L"[render-diag] raster dump saved: %s", path.c_str()).c_str());
 }
 
+// Blits a rasterised page onto the printer DC with plain GDI.
+//
+// bottomUpBgra holds 32bpp BGRX rows in bottom-up order (the conventional DIB
+// layout). The pixels are copied into a DIB section and stretched onto the
+// printer DC. GDI StretchBlt is the same mechanism the spooler test page
+// uses and is accepted by strict host-based drivers (HP M125-M126 PCLmS)
+// that discarded GDI+ DrawImage of a hand-wrapped scan0 bitmap.
+bool BlitRasterPage(HDC printerDc,
+                    const std::vector<unsigned char>& bottomUpBgra,
+                    int pixelWidth, int pixelHeight,
+                    float drawX, float drawY, float drawWidth, float drawHeight) {
+    if (printerDc == nullptr || bottomUpBgra.empty() ||
+        pixelWidth <= 0 || pixelHeight <= 0) {
+        return false;
+    }
+    BITMAPINFOHEADER infoHeader{};
+    infoHeader.biSize = sizeof(infoHeader);
+    infoHeader.biWidth = pixelWidth;
+    infoHeader.biHeight = pixelHeight;  // positive: bottom-up rows
+    infoHeader.biPlanes = 1;
+    infoHeader.biBitCount = 32;
+    infoHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP dib = ::CreateDIBSection(nullptr, reinterpret_cast<const BITMAPINFO*>(&infoHeader),
+                                     DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib == nullptr || bits == nullptr) {
+        if (dib != nullptr) ::DeleteObject(dib);
+        return false;
+    }
+    std::memcpy(bits, bottomUpBgra.data(), bottomUpBgra.size());
+
+    HDC memoryDc = ::CreateCompatibleDC(printerDc);
+    if (memoryDc == nullptr) {
+        ::DeleteObject(dib);
+        return false;
+    }
+    HGDIOBJ previous = ::SelectObject(memoryDc, dib);
+    ::SetStretchBltMode(printerDc, HALFTONE);
+    ::SetBrushOrgEx(printerDc, 0, 0, nullptr);
+    const BOOL blitted = ::StretchBlt(printerDc,
+                                      static_cast<int>(drawX), static_cast<int>(drawY),
+                                      static_cast<int>(drawWidth), static_cast<int>(drawHeight),
+                                      memoryDc, 0, 0, pixelWidth, pixelHeight, SRCCOPY);
+    ::GdiFlush();
+    ::SelectObject(memoryDc, previous);
+    ::DeleteDC(memoryDc);
+    ::DeleteObject(dib);
+    return blitted != FALSE;
+}
+
 bool DrawImagePage(void* graphics,
+                   HDC printerDc,
                    const RenderPage& page,
                    const RenderJobOptions& options,
                    const PageGeometry& geometry) {
@@ -486,6 +550,9 @@ bool DrawImagePage(void* graphics,
     UINT imageHeight = 0;
     float imageDpiX = 96.0f;
     float imageDpiY = 96.0f;
+    // Bottom-up copy of the rasterised pixels, kept alive for as long as the
+    // GDI+ wrapper bitmap references it and the DIB blit reads it.
+    std::vector<unsigned char> bottomUpPixels;
 
     if (page.hasRawPixels) {
         // Wrap the rasterised pixels in a GDI+ bitmap so the rest of the
@@ -495,20 +562,24 @@ bool DrawImagePage(void* graphics,
             page.rawPixels.size() < static_cast<std::size_t>(stride) * static_cast<std::size_t>(page.pixelHeight)) {
             return false;
         }
-        // The rasteriser hands over the rows in top-down order. A negative
-        // stride tells GDI+ that the buffer is stored that way, so the page
-        // does not have to be flipped before it is drawn.
-        //
-        // With a negative stride the buffer pointer has to address the first
-        // row of the image, which is the last row in storage order.
         DumpRasterDiagnostics(page, geometry);
+        // The rasteriser hands over the rows in TOP-DOWN order (PDFium).
+        // Both consumers below expect the conventional bottom-up layout, so
+        // build a flipped copy and wrap that with a normal positive stride
+        // instead of using the negative-stride trick, which strict printer
+        // drivers rejected (HP M125-M126 PCLmS printed blank pages).
+        bottomUpPixels.resize(page.rawPixels.size());
+        for (int y = 0; y < page.pixelHeight; ++y) {
+            const unsigned char* source = page.rawPixels.data() +
+                static_cast<std::size_t>(y) * static_cast<std::size_t>(stride);
+            unsigned char* target = bottomUpPixels.data() +
+                static_cast<std::size_t>(page.pixelHeight - 1 - y) * static_cast<std::size_t>(stride);
+            std::memcpy(target, source, static_cast<std::size_t>(stride));
+        }
         void* rawBitmap = nullptr;
-        unsigned char* pixelBuffer = const_cast<unsigned char*>(page.rawPixels.data());
-        unsigned char* topDownStart = pixelBuffer +
-            static_cast<std::size_t>(stride) * static_cast<std::size_t>(page.pixelHeight - 1);
-        if (GdiPlusFlat::GetApi().createBitmapFromScan0(page.pixelWidth, page.pixelHeight, -stride,
+        if (GdiPlusFlat::GetApi().createBitmapFromScan0(page.pixelWidth, page.pixelHeight, stride,
                                                GdiPlusFlat::kPixelFormat32bppARGB,
-                                               topDownStart, &rawBitmap) != GdiPlusFlat::kStatusOk ||
+                                               bottomUpPixels.data(), &rawBitmap) != GdiPlusFlat::kStatusOk ||
             rawBitmap == nullptr) {
             return false;
         }
@@ -627,6 +698,47 @@ bool DrawImagePage(void* graphics,
         if (GdiPlusFlat::GetApi().drawImageRectI(graphics, mono.Get(),
                                          static_cast<INT>(drawX), static_cast<INT>(drawY),
                                          static_cast<INT>(drawWidth), static_cast<INT>(drawHeight)) != GdiPlusFlat::kStatusOk) {
+            return false;
+        }
+        return true;
+    }
+
+    // Rasterised document pages (PDF/PCLm) already contain the document's
+    // own margins and represent the whole sheet, so they must land on paper
+    // at their true physical size. The old behaviour shrank the full-page
+    // raster into the printable area (about 8% smaller on an A4 queue) and
+    // added another margin on top, which made every PDF print with slightly
+    // smaller text than a direct local print. Draw 1:1 from the physical
+    // page corner and let the driver clip the hard margins; only scale down
+    // when the raster is genuinely larger than the sheet (e.g. an A3 PDF on
+    // an A4 queue). Through plain GDI: the strict M125-M126 PCLmS driver
+    // discarded the GDI+ DrawImage of a wrapped scan0 bitmap, while
+    // StretchBlt from a DIB section (the mechanism the spooler test page
+    // uses) prints reliably.
+    if (page.hasRawPixels) {
+        float sheetWidth = imageWidth / imageDpiX * geometry.dpiX;
+        float sheetHeight = imageHeight / imageDpiY * geometry.dpiY;
+        const float scale = static_cast<float>(options.scalePercent) / 100.0f;
+        if (scale > 0.0f && std::fabs(scale - 1.0f) > 0.001f) {
+            sheetWidth *= scale;
+            sheetHeight *= scale;
+        }
+        float pageWidth = geometry.physicalWidth;
+        float pageHeight = geometry.physicalHeight;
+        if (pageWidth <= 0.0f || pageHeight <= 0.0f) {
+            pageWidth = geometry.width + geometry.originX * 2.0f;
+            pageHeight = geometry.height + geometry.originY * 2.0f;
+        }
+        if (pageWidth > 0.0f && pageHeight > 0.0f &&
+            (sheetWidth > pageWidth * 1.01f || sheetHeight > pageHeight * 1.01f)) {
+            const float fit = std::min(pageWidth / sheetWidth, pageHeight / sheetHeight);
+            sheetWidth *= fit;
+            sheetHeight *= fit;
+        }
+        const float offsetX = std::max(0.0f, (pageWidth - sheetWidth) / 2.0f);
+        const float offsetY = std::max(0.0f, (pageHeight - sheetHeight) / 2.0f);
+        if (!BlitRasterPage(printerDc, bottomUpPixels, page.pixelWidth, page.pixelHeight,
+                            offsetX, offsetY, sheetWidth, sheetHeight)) {
             return false;
         }
         return true;
@@ -1124,7 +1236,7 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
                 break;
             }
             ScopedGdi<GraphicsDeleter> pageGraphics(rawPage);
-            if (!DrawImagePage(pageGraphics.Get(), page, options, geometry)) {
+            if (!DrawImagePage(pageGraphics.Get(), printerDc, page, options, geometry)) {
                 failed = true;
                 failure = L"The image payload could not be decoded for rendering.";
                 break;
