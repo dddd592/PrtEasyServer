@@ -560,14 +560,15 @@ bool DrawImagePage(void* graphics,
                    const RenderPage& page,
                    const RenderJobOptions& options,
                    const PageGeometry& geometry) {
+    // Declared before the GDI+ bitmap: the wrapped bitmap references this
+    // buffer's memory, so the buffer must outlive the bitmap (destruction
+    // happens in reverse declaration order).
+    std::vector<unsigned char> bottomUpPixels;
     ScopedGdi<BitmapDeleter> bitmap;
     UINT imageWidth = 0;
     UINT imageHeight = 0;
     float imageDpiX = 96.0f;
     float imageDpiY = 96.0f;
-    // Bottom-up copy of the rasterised pixels, kept alive for as long as the
-    // GDI+ wrapper bitmap references it and the DIB blit reads it.
-    std::vector<unsigned char> bottomUpPixels;
 
     if (page.hasRawPixels) {
         // Wrap the rasterised pixels in a GDI+ bitmap so the rest of the
@@ -1304,6 +1305,11 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     } else {
         ::EndDoc(printerDc);
     }
+    // Destroy every GDI+ object BEFORE GdiplusShutdown: the long-lived
+    // measurement Graphics would otherwise be deleted after the toolkit is
+    // shut down (undefined behaviour, observed as 0xC0000005 in the
+    // connection handler right after the document finished).
+    measureGraphics.Reset(nullptr);
     GdiPlusFlat::GetApi().shutdown(gdiplusToken);
     ::DeleteDC(printerDc);
     ::ClosePrinter(printerHandle);
