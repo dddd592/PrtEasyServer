@@ -718,7 +718,7 @@ bool DrawImagePage(void* graphics,
     if (page.hasRawPixels) {
         float sheetWidth = imageWidth / imageDpiX * geometry.dpiX;
         float sheetHeight = imageHeight / imageDpiY * geometry.dpiY;
-        const float scale = static_cast<float>(options.scalePercent) / 100.0f;
+        // Reuses the outer user scale factor computed above.
         if (scale > 0.0f && std::fabs(scale - 1.0f) > 0.001f) {
             sheetWidth *= scale;
             sheetHeight *= scale;
