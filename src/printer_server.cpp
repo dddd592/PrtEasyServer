@@ -697,6 +697,38 @@ void PrinterServer::CleanupJobArchiveQuota() const {
     const std::wstring archiveDir = std::wstring(tempRoot) + L"\\PrtEasyServer_jobs";
     const std::wstring pattern = archiveDir + L"\\job_*.prn";
 
+    // Age out the render diagnostic dump (%TEMP%\PrtEasyServer_render_dump.bmp).
+    // The dump overwrites a fixed name so it can never accumulate, but it is
+    // still up to ~25 MB of one-off diagnostic data: keep it for 7 days so a
+    // blank-page investigation stays possible, then let the next startup
+    // remove it. Runs before the archive quota early-return below.
+    constexpr unsigned long long kRenderDumpMaxAgeDays = 7;
+    const unsigned long long nowFileTime = []() {
+        FILETIME now{};
+        ::GetSystemTimeAsFileTime(&now);
+        return (static_cast<unsigned long long>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    }();
+    const unsigned long long dumpMaxAge = kRenderDumpMaxAgeDays * 24ULL * 3600ULL * 10000000ULL;  // 100ns ticks
+    {
+        const std::wstring dumpPath = std::wstring(tempRoot) + L"\\PrtEasyServer_render_dump.bmp";
+        WIN32_FIND_DATAW dumpData{};
+        HANDLE dumpFind = ::FindFirstFileW(dumpPath.c_str(), &dumpData);
+        if (dumpFind != INVALID_HANDLE_VALUE) {
+            ::FindClose(dumpFind);
+            if ((dumpData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                const unsigned long long lastWrite =
+                    (static_cast<unsigned long long>(dumpData.ftLastWriteTime.dwHighDateTime) << 32) |
+                    dumpData.ftLastWriteTime.dwLowDateTime;
+                if (nowFileTime > dumpMaxAge && lastWrite < nowFileTime - dumpMaxAge) {
+                    if (::DeleteFileW(dumpPath.c_str())) {
+                        Log(UiText(L"Expired render diagnostic dump (older than 7 days) removed.",
+                                   L"已刪除超過 7 天的渲染診斷轉儲檔案。"));
+                    }
+                }
+            }
+        }
+    }
+
     struct ArchiveFile {
         std::wstring path;
         unsigned long long size = 0;
