@@ -128,7 +128,7 @@ private:
     // driver profile for the target printer.
     std::wstring ResolveEffectiveMode(const std::wstring& printerName, const std::vector<unsigned char>& data) const;
 
-    void HttpAcceptLoop();
+    void HttpAcceptLoop(SOCKET listenSocket);
     void HandleHttpClient(SOCKET clientSocket);
     void HandleHttpClientGuarded(SOCKET clientSocket);
     // SEH frame separated from HandleHttpClientGuarded (C2712: the job
@@ -178,6 +178,11 @@ private:
     std::vector<std::unique_ptr<ListenerContext>> listeners_;
     SOCKET httpSocket_ = INVALID_SOCKET;
     std::thread httpThread_;
+    // Opportunistic IPv6 listener for the web page / print API (mirrors the
+    // RAW dual-stack listeners). :: with IPV6_V6ONLY so it never conflicts
+    // with the IPv4 socket above; machines without IPv6 simply skip it.
+    SOCKET httpSocketV6_ = INVALID_SOCKET;
+    std::thread httpThreadV6_;
     std::thread driverThread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};

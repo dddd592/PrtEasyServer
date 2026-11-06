@@ -1161,7 +1161,7 @@ bool PrinterServer::Start() {
         httpAddr.sin_addr.s_addr = htonl(INADDR_ANY);
         httpAddr.sin_port = htons(static_cast<u_short>(webPort));
         if (::bind(httpSocket_, reinterpret_cast<sockaddr*>(&httpAddr), sizeof(httpAddr)) == 0 && ::listen(httpSocket_, SOMAXCONN) == 0) {
-            httpThread_ = std::thread(&PrinterServer::HttpAcceptLoop, this);
+            httpThread_ = std::thread(&PrinterServer::HttpAcceptLoop, this, httpSocket_);
             Log(FormatString(UiText(L"Web setup page: %s",
                                     L"網頁設定頁面: %s").c_str(),
                              GetWebUrl().c_str()));
@@ -1172,6 +1172,38 @@ bool PrinterServer::Start() {
             ::closesocket(httpSocket_);
             httpSocket_ = INVALID_SOCKET;
         }
+    }
+    // IPv6 web listener is opportunistic, mirroring the RAW listeners: it
+    // serves clients that resolve the server hostname to an AAAA record so
+    // the settings page and the print API work over IPv6 as well. Machines
+    // without IPv6 (or with it disabled) keep working over IPv4 only.
+    if (httpSocket_ != INVALID_SOCKET) {
+        httpSocketV6_ = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        bool v6HttpUp = false;
+        if (httpSocketV6_ != INVALID_SOCKET) {
+            const BOOL exclusive = TRUE;
+            ::setsockopt(httpSocketV6_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                         reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+            const DWORD v6only = 1;
+            ::setsockopt(httpSocketV6_, IPPROTO_IPV6, IPV6_V6ONLY,
+                         reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+            sockaddr_in6 httpAddr6{};
+            httpAddr6.sin6_family = AF_INET6;
+            httpAddr6.sin6_addr = in6addr_any;
+            httpAddr6.sin6_port = htons(static_cast<u_short>(webPort));
+            if (::bind(httpSocketV6_, reinterpret_cast<sockaddr*>(&httpAddr6), sizeof(httpAddr6)) == 0 &&
+                ::listen(httpSocketV6_, SOMAXCONN) == 0) {
+                httpThreadV6_ = std::thread(&PrinterServer::HttpAcceptLoop, this, httpSocketV6_);
+                v6HttpUp = true;
+            } else {
+                ::closesocket(httpSocketV6_);
+                httpSocketV6_ = INVALID_SOCKET;
+            }
+        }
+        Log(UiText(v6HttpUp ? L"Web server is also listening on IPv6."
+                            : L"IPv6 web listener unavailable; IPv4 still active.",
+                   v6HttpUp ? L"網頁伺服器已同時監聽 IPv6。"
+                            : L"IPv6 網頁監聽不可用，IPv4 繼續服務。"));
     }
 
     Log(UiText(L"Server started.", L"伺服器已啟動。"));
@@ -1233,7 +1265,8 @@ bool PrinterServer::Start() {
 }
 
 void PrinterServer::Stop() {
-    const bool wasRunning = running_ || !listeners_.empty() || httpSocket_ != INVALID_SOCKET;
+    const bool wasRunning = running_ || !listeners_.empty() || httpSocket_ != INVALID_SOCKET ||
+                            httpSocketV6_ != INVALID_SOCKET;
     stopRequested_ = true;
     running_ = false;
 
@@ -1241,8 +1274,15 @@ void PrinterServer::Stop() {
         ::closesocket(httpSocket_);
         httpSocket_ = INVALID_SOCKET;
     }
+    if (httpSocketV6_ != INVALID_SOCKET) {
+        ::closesocket(httpSocketV6_);
+        httpSocketV6_ = INVALID_SOCKET;
+    }
     if (httpThread_.joinable()) {
         httpThread_.join();
+    }
+    if (httpThreadV6_.joinable()) {
+        httpThreadV6_.join();
     }
 
     for (std::unique_ptr<ListenerContext>& listener : listeners_) {
@@ -1871,11 +1911,11 @@ void PrinterServer::SendHttpFile(SOCKET clientSocket,
     SendHttpResponse(clientSocket, 200, "OK", contentType, data, headers);
 }
 
-void PrinterServer::HttpAcceptLoop() {
-    while (!stopRequested_ && httpSocket_ != INVALID_SOCKET) {
-        sockaddr_in clientAddr{};
+void PrinterServer::HttpAcceptLoop(SOCKET listenSocket) {
+    while (!stopRequested_ && listenSocket != INVALID_SOCKET) {
+        sockaddr_storage clientAddr{};
         int clientLen = sizeof(clientAddr);
-        SOCKET clientSocket = ::accept(httpSocket_, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+        SOCKET clientSocket = ::accept(listenSocket, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
         if (clientSocket == INVALID_SOCKET) {
             if (!stopRequested_) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
