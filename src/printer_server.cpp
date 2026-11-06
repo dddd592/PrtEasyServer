@@ -1149,6 +1149,12 @@ bool PrinterServer::Start() {
         return true;
     };
 
+    // One concise startup line per port: "RAW %d (IPv4+IPv6)" when the
+    // opportunistic IPv6 socket came up too, plain otherwise. The old code
+    // logged once per socket (three lines per port on dual-stack machines),
+    // which drowned the startup log.
+    struct RawPortSummary { int port; std::wstring printerName; bool v6ok; };
+    std::vector<RawPortSummary> rawSummaries;
     for (const PrinterConfigEntry& printer : printers) {
         if (!createRawListener(AF_INET, printer, newListeners)) {
             Log(UiText(L"Failed to bind RAW port (IPv4).",
@@ -1160,15 +1166,8 @@ bool PrinterServer::Start() {
         // disabled) keep working over IPv4 only. It exists so that clients
         // resolving the server hostname to an AAAA record (which used to
         // make the port monitor silently fail) can connect as well.
-        if (createRawListener(AF_INET6, printer, newListeners)) {
-            Log(FormatString(UiText(L"Listening on RAW %d (IPv6) for printer: %s",
-                                    L"已開始監聽 RAW %d（IPv6），印表機: %s").c_str(),
-                             printer.port, printer.printerName.c_str()));
-        } else {
-            Log(FormatString(UiText(L"IPv6 RAW listener unavailable on port %d; IPv4 still active.",
-                                    L"連接埠 %d 的 IPv6 RAW 監聽不可用，IPv4 繼續服務。").c_str(),
-                             printer.port));
-        }
+        const bool v6ok = createRawListener(AF_INET6, printer, newListeners);
+        rawSummaries.push_back({printer.port, printer.printerName, v6ok});
     }
 
     listeners_ = std::move(newListeners);
@@ -1177,9 +1176,20 @@ bool PrinterServer::Start() {
 
     for (std::unique_ptr<ListenerContext>& listener : listeners_) {
         listener->thread = std::thread(&PrinterServer::RawAcceptLoop, this, listener.get());
-        Log(FormatString(UiText(L"Listening on RAW %d for printer: %s",
-                                L"已開始監聽 RAW %d，印表機: %s").c_str(),
-                         listener->printer.port, listener->printer.printerName.c_str()));
+    }
+    for (const RawPortSummary& summary : rawSummaries) {
+        if (summary.v6ok) {
+            Log(FormatString(UiText(L"Listening on RAW %d (IPv4+IPv6) for printer: %s",
+                                    L"已開始監聽 RAW %d（IPv4+IPv6），印表機: %s").c_str(),
+                             summary.port, summary.printerName.c_str()));
+        } else {
+            Log(FormatString(UiText(L"Listening on RAW %d for printer: %s",
+                                    L"已開始監聽 RAW %d，印表機: %s").c_str(),
+                             summary.port, summary.printerName.c_str()));
+            Log(FormatString(UiText(L"IPv6 RAW listener unavailable on port %d; IPv4 still active.",
+                                    L"連接埠 %d 的 IPv6 RAW 監聽不可用，IPv4 繼續服務。").c_str(),
+                             summary.port));
+        }
     }
 
     httpSocket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1194,8 +1204,37 @@ bool PrinterServer::Start() {
         httpAddr.sin_port = htons(static_cast<u_short>(webPort));
         if (::bind(httpSocket_, reinterpret_cast<sockaddr*>(&httpAddr), sizeof(httpAddr)) == 0 && ::listen(httpSocket_, SOMAXCONN) == 0) {
             httpThread_ = std::thread(&PrinterServer::HttpAcceptLoop, this, httpSocket_);
-            Log(FormatString(UiText(L"Web setup page: %s",
-                                    L"網頁設定頁面: %s").c_str(),
+            // IPv6 web listener is opportunistic, mirroring the RAW
+            // listeners: serves clients that resolve the server hostname to
+            // an AAAA record. Machines without IPv6 keep IPv4-only service.
+            bool v6HttpUp = false;
+            httpSocketV6_ = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+            if (httpSocketV6_ != INVALID_SOCKET) {
+                const BOOL exclusive = TRUE;
+                ::setsockopt(httpSocketV6_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                             reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+                const DWORD v6only = 1;
+                ::setsockopt(httpSocketV6_, IPPROTO_IPV6, IPV6_V6ONLY,
+                             reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+                sockaddr_in6 httpAddr6{};
+                httpAddr6.sin6_family = AF_INET6;
+                httpAddr6.sin6_addr = in6addr_any;
+                httpAddr6.sin6_port = htons(static_cast<u_short>(webPort));
+                if (::bind(httpSocketV6_, reinterpret_cast<sockaddr*>(&httpAddr6), sizeof(httpAddr6)) == 0 &&
+                    ::listen(httpSocketV6_, SOMAXCONN) == 0) {
+                    httpThreadV6_ = std::thread(&PrinterServer::HttpAcceptLoop, this, httpSocketV6_);
+                    v6HttpUp = true;
+                } else {
+                    ::closesocket(httpSocketV6_);
+                    httpSocketV6_ = INVALID_SOCKET;
+                }
+            }
+            // One concise line; the (IPv4+IPv6) tag doubles as the IPv6
+            // success indicator instead of a separate log line.
+            Log(FormatString(UiText(v6HttpUp ? L"Web setup page (IPv4+IPv6): %s"
+                                             : L"Web setup page: %s",
+                                    v6HttpUp ? L"網頁設定頁面（IPv4+IPv6）: %s"
+                                             : L"網頁設定頁面: %s").c_str(),
                              GetWebUrl().c_str()));
         } else {
             Log(FormatString(UiText(L"Web server could not bind to port %d.",
@@ -1204,38 +1243,6 @@ bool PrinterServer::Start() {
             ::closesocket(httpSocket_);
             httpSocket_ = INVALID_SOCKET;
         }
-    }
-    // IPv6 web listener is opportunistic, mirroring the RAW listeners: it
-    // serves clients that resolve the server hostname to an AAAA record so
-    // the settings page and the print API work over IPv6 as well. Machines
-    // without IPv6 (or with it disabled) keep working over IPv4 only.
-    if (httpSocket_ != INVALID_SOCKET) {
-        httpSocketV6_ = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
-        bool v6HttpUp = false;
-        if (httpSocketV6_ != INVALID_SOCKET) {
-            const BOOL exclusive = TRUE;
-            ::setsockopt(httpSocketV6_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-                         reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
-            const DWORD v6only = 1;
-            ::setsockopt(httpSocketV6_, IPPROTO_IPV6, IPV6_V6ONLY,
-                         reinterpret_cast<const char*>(&v6only), sizeof(v6only));
-            sockaddr_in6 httpAddr6{};
-            httpAddr6.sin6_family = AF_INET6;
-            httpAddr6.sin6_addr = in6addr_any;
-            httpAddr6.sin6_port = htons(static_cast<u_short>(webPort));
-            if (::bind(httpSocketV6_, reinterpret_cast<sockaddr*>(&httpAddr6), sizeof(httpAddr6)) == 0 &&
-                ::listen(httpSocketV6_, SOMAXCONN) == 0) {
-                httpThreadV6_ = std::thread(&PrinterServer::HttpAcceptLoop, this, httpSocketV6_);
-                v6HttpUp = true;
-            } else {
-                ::closesocket(httpSocketV6_);
-                httpSocketV6_ = INVALID_SOCKET;
-            }
-        }
-        Log(UiText(v6HttpUp ? L"Web server is also listening on IPv6."
-                            : L"IPv6 web listener unavailable; IPv4 still active.",
-                   v6HttpUp ? L"網頁伺服器已同時監聽 IPv6。"
-                            : L"IPv6 網頁監聽不可用，IPv4 繼續服務。"));
     }
 
     Log(UiText(L"Server started.", L"伺服器已啟動。"));
@@ -2486,6 +2493,7 @@ void PrinterServer::StartDriverPackagingThread() {
 void PrinterServer::DriverPackagingWorker() {
     std::vector<WebPrinterEntry> entries = BuildWebEntries();
     std::vector<std::wstring> seen;
+    std::vector<std::wstring> packagedNames;
     for (const WebPrinterEntry& entry : entries) {
         if (stopRequested_) {
             return;
@@ -2498,14 +2506,28 @@ void PrinterServer::DriverPackagingWorker() {
         std::wstring archivePath;
         std::wstring errorText;
         if (EnsureDriverArchive(entry, &archivePath, &errorText)) {
-            Log(FormatString(UiText(L"Driver package ready: %s",
-                                    L"驅動封裝完成: %s").c_str(),
-                             archivePath.c_str()));
+            // Collect for a single summary line instead of one log line per
+            // driver: N printers sharing drivers produced N near-identical
+            // startup lines. Failures are still logged individually below.
+            packagedNames.push_back(entry.driverArchiveName);
         } else {
             Log(FormatString(UiText(L"Driver package skipped for %s: %s",
                                     L"略過驅動封裝 %s: %s").c_str(),
                              entry.driverName.c_str(), errorText.c_str()));
         }
+    }
+    if (!packagedNames.empty()) {
+        std::wstring joined;
+        for (std::size_t i = 0; i < packagedNames.size(); ++i) {
+            if (i > 0) {
+                joined += L"、";
+            }
+            joined += packagedNames[i];
+        }
+        Log(FormatString(UiText(L"%u driver package(s) ready: %s",
+                                L"驅動封裝完成 %u 個: %s").c_str(),
+                         static_cast<unsigned int>(packagedNames.size()),
+                         joined.c_str()));
     }
 }
 
