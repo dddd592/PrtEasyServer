@@ -29,6 +29,24 @@ struct GdiPlusBitmapGuard {
     }
 };
 
+// Reference-counted GDI+ session. The label encoders run BEFORE the raster
+// render pipeline in PrintRendered, so they cannot rely on that path's
+// Startup/Shutdown pair: every entry point here keeps its own session alive
+// for the duration of its GDI+ work.
+struct GdiPlusSessionGuard {
+    bool active = false;
+    explicit GdiPlusSessionGuard(std::wstring* errorText) {
+        active = GdiPlusFlat::EnsureStarted(errorText);
+    }
+    ~GdiPlusSessionGuard() {
+        if (active) {
+            GdiPlusFlat::ReleaseStarted();
+        }
+    }
+    GdiPlusSessionGuard(const GdiPlusSessionGuard&) = delete;
+    GdiPlusSessionGuard& operator=(const GdiPlusSessionGuard&) = delete;
+};
+
 bool ContainsNameToken(const std::wstring& haystack,
                        const std::vector<const wchar_t*>& tokens) {
     const std::wstring lowered = ToLowerCopy(haystack);
@@ -48,7 +66,8 @@ bool DecodeImageToPixels(const std::vector<unsigned char>& imageBytes,
                          int targetHeight,
                          std::vector<unsigned char>* pixels,
                          std::wstring* errorText) {
-    if (!GdiPlusFlat::EnsureApiLoaded(errorText)) {
+    GdiPlusSessionGuard session(errorText);
+    if (!session.active) {
         return false;
     }
     HGLOBAL handle = ::GlobalAlloc(GMEM_MOVEABLE, imageBytes.size());
@@ -126,11 +145,13 @@ bool DecodeImageToPixels(const std::vector<unsigned char>& imageBytes,
         target.bitmap = bitmap;
     }
 
-    HDC memoryDc = ::CreateCompatibleDC(nullptr);
+    // The Graphics must wrap the TARGET bitmap so drawing lands in our
+    // pixel buffer. A Graphics from CreateCompatibleDC would draw onto the
+    // DC's stock 1x1 monochrome surface, silently discarding everything and
+    // leaving the buffer white.
     void* graphics = nullptr;
     bool ok = false;
-    if (memoryDc != nullptr &&
-        GdiPlusFlat::GetApi().createFromHDC(memoryDc, &graphics) == GdiPlusFlat::kStatusOk &&
+    if (GdiPlusFlat::GetApi().getImageGraphicsContext(target.bitmap, &graphics) == GdiPlusFlat::kStatusOk &&
         graphics != nullptr) {
         GdiPlusFlat::GetApi().setInterpolationMode(graphics, GdiPlusFlat::kInterpolationModeHighQualityBicubic);
         ok = GdiPlusFlat::GetApi().drawImageRectI(graphics, source.bitmap, 0, 0, targetWidth, targetHeight) ==
@@ -140,7 +161,6 @@ bool DecodeImageToPixels(const std::vector<unsigned char>& imageBytes,
     } else {
         if (errorText) *errorText = L"Could not create the drawing surface.";
     }
-    if (memoryDc != nullptr) ::DeleteDC(memoryDc);
     if (!ok && errorText != nullptr && errorText->empty()) {
         *errorText = L"The picture could not be drawn onto the label bitmap.";
     }
@@ -274,6 +294,19 @@ LabelLanguage DetectLabelLanguage(const std::wstring& printerName,
     return LabelLanguage::None;
 }
 
+int InferEscPosHeadWidthDots(const std::wstring& printerName,
+                             const std::wstring& driverName) {
+    // The 58 mm head class: any queue or driver whose name advertises it.
+    static const std::vector<const wchar_t*> k58mmTokens = {
+        L"58mm", L"pos58", L"pos-58", L"gp-58", L"rp58", L"mpt-58",
+    };
+    if (ContainsNameToken(printerName, k58mmTokens) ||
+        ContainsNameToken(driverName, k58mmTokens)) {
+        return 384;
+    }
+    return 576;  // 80 mm head, the ESC/POS default
+}
+
 bool LooksLikeZplPayload(const std::vector<unsigned char>& data) {
     // ^XA is the ZPL start-of-format command; a few producers prefix other
     // ^-commands, so also scan the first bytes.
@@ -299,6 +332,7 @@ bool LooksLikeEscPosPayload(const std::vector<unsigned char>& data) {
 bool EncodeLabelPage(LabelLanguage language,
                      const RenderPage& page,
                      int dotsPerMm,
+                     int escPosMaxWidthDots,
                      std::vector<unsigned char>* out,
                      std::wstring* errorText) {
     if (out == nullptr) return false;
@@ -317,7 +351,9 @@ bool EncodeLabelPage(LabelLanguage language,
         return false;
     }
 
-    const int maxWidthDots = (language == LabelLanguage::EscPos) ? 576 : 0;  // 80 mm head; ZPL sizes itself
+    // ZPL sizes itself via ^PW; ESC/POS clamps to the detected head width
+    // (384 dots for the 58 mm class, 576 for the 80 mm default).
+    const int maxWidthDots = (language == LabelLanguage::EscPos) ? escPosMaxWidthDots : 0;
     int targetWidth = 0;
     int targetHeight = 0;
     std::vector<unsigned char> pixels;
@@ -332,6 +368,12 @@ bool EncodeLabelPage(LabelLanguage language,
                           &targetWidth, &targetHeight);
     } else {
         // Pictures: decode and scale to head resolution in one GDI+ pass.
+        // The session must be alive before any Gdip* call: this branch runs
+        // outside the render pipeline's Startup/Shutdown pair.
+        GdiPlusSessionGuard session(errorText);
+        if (!session.active) {
+            return false;
+        }
         if (page.imageBytes.empty()) {
             if (errorText) *errorText = L"The picture payload is empty.";
             return false;

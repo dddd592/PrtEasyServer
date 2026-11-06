@@ -1444,7 +1444,18 @@ void MainWindow::OnApplyLanguage() {
 }
 
 void MainWindow::RestartApplication(bool restoreServer) {
-    std::wstring commandLine = L"\"" + JoinPath(GetModuleDirectory(), L"PrtEasyServer.exe") + L"\"";
+    // Spawn the running executable itself, never a hard-coded name: the build
+    // output and deployment copies may be renamed (e.g. PrtEasyServer-Custom.exe),
+    // and a wrong path used to quit the app without starting a replacement.
+    wchar_t modulePath[32768] = {};
+    const DWORD moduleLen = ::GetModuleFileNameW(nullptr, modulePath, 32768);
+    if (moduleLen == 0 || moduleLen >= 32768) {
+        ::MessageBoxW(hwnd_,
+                      L"Failed to determine the application path; the program keeps running.\r\n无法确定程序路径，程序将继续运行。",
+                      localizer_.Get(L"app_title").c_str(), MB_ICONERROR | MB_OK);
+        return;
+    }
+    std::wstring commandLine = L"\"" + std::wstring(modulePath) + L"\"";
     if (restoreServer) {
         commandLine += L" --autostart";
     }
@@ -1457,9 +1468,13 @@ void MainWindow::RestartApplication(bool restoreServer) {
     if (::CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE, 0, nullptr, GetModuleDirectory().c_str(), &startupInfo, &processInfo)) {
         ::CloseHandle(processInfo.hThread);
         ::CloseHandle(processInfo.hProcess);
+        QuitApplication();
+        return;
     }
 
-    QuitApplication();
+    ::MessageBoxW(hwnd_,
+                  L"Failed to restart the application; the program keeps running.\r\n重启新实例失败，程序将继续运行。",
+                  localizer_.Get(L"app_title").c_str(), MB_ICONERROR | MB_OK);
 }
 
 void MainWindow::AddTrayIcon() {

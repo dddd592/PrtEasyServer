@@ -436,7 +436,11 @@ bool RenderPdfPages(const std::vector<unsigned char>& pdfBytes,
 
         // Clear the page so that transparent areas stay white.
         gApi.bitmapFillRect(bitmap.get(), 0, 0, pixelWidth, pixelHeight, kWhiteBgra);
-        gApi.renderPageBitmap(bitmap.get(), page.get(), 0, 0, pixelWidth, pixelHeight, 0, 0);
+        // flags bit 0 = FPDF_ANNOT (the SDK header may not be included here):
+        // without it annotations, highlights, stamps and filled AcroForm
+        // fields are silently missing from the printed page.
+        constexpr int kRenderFlagsAnnot = 0x01;
+        gApi.renderPageBitmap(bitmap.get(), page.get(), 0, 0, pixelWidth, pixelHeight, 0, kRenderFlagsAnnot);
 
         PdfPageBitmap output;
         output.width = pixelWidth;

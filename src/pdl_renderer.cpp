@@ -348,8 +348,13 @@ bool PageLooksBlank(const RenderPage& page) {
             ++nonWhite;
         }
     }
-    // 256 samples of a 1/16 grid ≈ 4096 real pixels ≈ 0.05% coverage.
-    return nonWhite < 256;
+    // Blank when the estimated ink coverage is below ~0.05%. The ratio form
+    // scales with the page: a fixed sample count used to misjudge small
+    // pages (a fully black receipt-sized page never reached the threshold).
+    // nonWhite counts 1-in-16 samples, so coverage ≈ nonWhite*16/total.
+    const unsigned long long coverageSamples =
+        static_cast<unsigned long long>(nonWhite) * 32000ULL;  // 16 / 0.0005
+    return coverageSamples < static_cast<unsigned long long>(total);
 }
 
 }  // namespace

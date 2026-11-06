@@ -1013,7 +1013,11 @@ bool ApplyRenderOptionsToDevMode(void* devMode,
                 mode->dmPaperSize = DMPAPER_USER;
                 mode->dmPaperWidth = static_cast<short>(widthMm * 10);
                 mode->dmPaperLength = static_cast<short>(heightMm * 10);
-                fields |= DM_PAPERSIZE;
+                // DEVMODE contract: a driver ignores every field whose flag
+                // is not set in dmFields, so custom dimensions must declare
+                // all three or the driver silently falls back to the queue's
+                // default paper.
+                fields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
             } else {
                 bool numeric = true;
                 for (wchar_t ch : paper) {
@@ -1172,13 +1176,12 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     }
     TraceStep(L"[render-trace] printer DC created");
 
-    ULONG_PTR gdiplusToken = 0;
-    GdiPlusFlat::StartupInputValue gdiplusInput;
-    GdiPlusFlat::StartupOutputValue gdiplusOutput;
-    if (GdiPlusFlat::GetApi().startup(&gdiplusToken, &gdiplusInput, &gdiplusOutput) != GdiPlusFlat::kStatusOk) {
+    // Reference-counted GDI+ session: the label encoders may also have an
+    // active session, so Startup/Shutdown must nest instead of being a bare
+    // process-wide pair here.
+    if (!GdiPlusFlat::EnsureStarted(&result.errorText)) {
         ::DeleteDC(printerDc);
         ::ClosePrinter(printerHandle);
-        result.errorText = L"GDI+ could not be initialised.";
         return result;
     }
     TraceStep(L"[render-trace] GDI+ started");
@@ -1193,7 +1196,7 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     gdiDocInfo.cbSize = sizeof(DOCINFOW);
     gdiDocInfo.lpszDocName = const_cast<LPWSTR>(L"PrtEasyServer Render Job");
     if (::StartDocW(printerDc, &gdiDocInfo) <= 0) {
-        GdiPlusFlat::GetApi().shutdown(gdiplusToken);
+        GdiPlusFlat::ReleaseStarted();
         ::DeleteDC(printerDc);
         ::ClosePrinter(printerHandle);
         result.errorText = L"StartDoc failed: " + FormatLastErrorMessage();
@@ -1208,7 +1211,7 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     void* rawMeasure = nullptr;
     if (GdiPlusFlat::GetApi().createFromHDC(printerDc, &rawMeasure) != GdiPlusFlat::kStatusOk || rawMeasure == nullptr) {
         ::AbortDoc(printerDc);
-        GdiPlusFlat::GetApi().shutdown(gdiplusToken);
+        GdiPlusFlat::ReleaseStarted();
         ::DeleteDC(printerDc);
         ::ClosePrinter(printerHandle);
         result.errorText = L"A GDI+ graphics context could not be created for the printer.";
@@ -1310,7 +1313,7 @@ RenderResult RenderPagesToPrinter(const std::vector<RenderPage>& pages,
     // shut down (undefined behaviour, observed as 0xC0000005 in the
     // connection handler right after the document finished).
     measureGraphics.Reset(nullptr);
-    GdiPlusFlat::GetApi().shutdown(gdiplusToken);
+    GdiPlusFlat::ReleaseStarted();
     ::DeleteDC(printerDc);
     ::ClosePrinter(printerHandle);
     TraceStep(L"[render-trace] doc finished");

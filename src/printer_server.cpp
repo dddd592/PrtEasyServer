@@ -1347,12 +1347,13 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
         }
         const LabelLanguage labelLanguage = DetectLabelLanguage(printerName, labelDriverName);
         if (labelLanguage != LabelLanguage::None) {
+            const int headWidthDots = InferEscPosHeadWidthDots(printerName, labelDriverName);
             std::vector<unsigned char> labelStream;
             std::wstring encodeError;
             bool encodedAll = true;
             for (const RenderPage& page : pages) {
                 std::vector<unsigned char> encoded;
-                if (!EncodeLabelPage(labelLanguage, page, 8, &encoded, &encodeError)) {
+                if (!EncodeLabelPage(labelLanguage, page, 8, headWidthDots, &encoded, &encodeError)) {
                     Log(FormatString(L"Label encoding skipped a page (%s); falling back to the GDI render path.",
                                      encodeError.c_str()));
                     encodedAll = false;
@@ -1409,11 +1410,21 @@ void PrinterServer::RawAcceptLoop(ListenerContext* listener) {
             continue;
         }
 
-        RawClientJob* job = new RawClientJob();
-        job->clientSocket = clientSocket;
-        job->clientAddress = clientAddr;
-        job->printer = listener->printer;
-        std::thread(&PrinterServer::HandleRawClientGuarded, this, job).detach();
+        // An allocation or thread-creation failure inside this loop would
+        // otherwise escape as an unhandled exception and terminate the whole
+        // server process; drop that one connection and keep listening.
+        RawClientJob* job = nullptr;
+        try {
+            job = new RawClientJob();
+            job->clientSocket = clientSocket;
+            job->clientAddress = clientAddr;
+            job->printer = listener->printer;
+            std::thread(&PrinterServer::HandleRawClientGuarded, this, job).detach();
+        } catch (...) {
+            delete job;
+            ::closesocket(clientSocket);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 
@@ -1480,21 +1491,38 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
     std::vector<unsigned char> data;
     data.reserve(65536);
     unsigned char buffer[8192] = {};
+    bool receiveTimedOut = false;
     while (true) {
         const int received = ::recv(clientSocket, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-        if (received <= 0) {
-            break;
+        if (received > 0) {
+            if (data.size() + static_cast<std::size_t>(received) > kMaxJobBytes) {
+                Log(FormatString(L"Job from %s exceeded the %u MiB limit and was discarded.",
+                                 clientLabel.c_str(), 256u));
+                data.clear();
+                break;
+            }
+            data.insert(data.end(), buffer, buffer + received);
+            continue;
         }
-        if (data.size() + static_cast<std::size_t>(received) > kMaxJobBytes) {
-            Log(FormatString(L"Job from %s exceeded the %u MiB limit and was discarded.",
-                             clientLabel.c_str(), 256u));
-            data.clear();
-            break;
+        if (received == 0) {
+            break;  // clean close: the RAW 9100 job end marker
         }
-        data.insert(data.end(), buffer, buffer + received);
+        if (::WSAGetLastError() == WSAETIMEDOUT) {
+            // A stalled client must NOT hand a truncated payload to the
+            // printer: half a job prints as garbage pages with no warning.
+            receiveTimedOut = true;
+        }
+        break;  // connection reset / other error: treat like a close
     }
 
     ::closesocket(clientSocket);
+
+    if (receiveTimedOut) {
+        Log(FormatString(UiText(L"Receive timeout after %u bytes from %s; the job was discarded.",
+                                L"\u63a5\u6536\u8d85\u6642\uff08\u5df2\u6536 %u \u4f4d\u5143\u7d44\uff0c\u4f86\u81ea %s\uff09\uff0c\u4efb\u52d9\u5df2\u68c4\u7528\u3002").c_str(),
+                         static_cast<unsigned int>(data.size()), clientLabel.c_str()));
+        return;
+    }
 
     if (data.empty()) {
         Log(FormatString(UiText(L"Connection closed with no data from %s.",
@@ -1618,7 +1646,12 @@ void PrinterServer::HttpAcceptLoop() {
             }
             continue;
         }
-        std::thread(&PrinterServer::HandleHttpClientGuarded, this, clientSocket).detach();
+        try {
+            std::thread(&PrinterServer::HandleHttpClientGuarded, this, clientSocket).detach();
+        } catch (...) {
+            ::closesocket(clientSocket);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 

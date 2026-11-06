@@ -22,6 +22,11 @@ enum class LabelLanguage {
 LabelLanguage DetectLabelLanguage(const std::wstring& printerName,
                                   const std::wstring& driverName);
 
+// Best-effort ESC/POS print head width in dots from the queue/driver names:
+// 384 for the 58 mm class, 576 (the 80 mm default) otherwise.
+int InferEscPosHeadWidthDots(const std::wstring& printerName,
+                             const std::wstring& driverName);
+
 // Payload sniffing for accurate log labels and RAW routing decisions.
 bool LooksLikeZplPayload(const std::vector<unsigned char>& data);
 bool LooksLikeEscPosPayload(const std::vector<unsigned char>& data);
@@ -35,8 +40,11 @@ bool LooksLikeEscPosPayload(const std::vector<unsigned char>& data);
 //
 // dotsPerMm is the print head resolution: 8 (203 dpi) for the vast majority
 // of thermal printers, 12 (300 dpi) for high resolution heads.
+// escPosMaxWidthDots clamps the raster to the head width for ESC/POS queues
+// (use InferEscPosHeadWidthDots); pass 0 for ZPL, whose ^PW sizes itself.
 bool EncodeLabelPage(LabelLanguage language,
                      const RenderPage& page,
                      int dotsPerMm,
+                     int escPosMaxWidthDots,
                      std::vector<unsigned char>* out,
                      std::wstring* errorText);

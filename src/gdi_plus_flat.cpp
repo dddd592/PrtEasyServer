@@ -101,6 +101,7 @@ bool EnsureApiLoaded(std::wstring* errorText) {
     ok &= Resolve(gModule, "GdipCreateBitmapFromScan0", &gApi.createBitmapFromScan0);
     ok &= Resolve(gModule, "GdipCreateHBITMAPFromBitmap", &gApi.createHBITMAPFromBitmap);
     ok &= Resolve(gModule, "GdipCreateFromHDC", &gApi.createFromHDC);
+    ok &= Resolve(gModule, "GdipGetImageGraphicsContext", &gApi.getImageGraphicsContext);
     ok &= Resolve(gModule, "GdipDeleteGraphics", &gApi.deleteGraphics);
     ok &= Resolve(gModule, "GdipDeleteFont", &gApi.deleteFont);
     ok &= Resolve(gModule, "GdipDeleteFontFamily", &gApi.deleteFontFamily);
@@ -140,6 +141,41 @@ bool EnsureApiLoaded(std::wstring* errorText) {
     gStatus = L"GDI+ is available.";
     if (errorText) *errorText = gStatus;
     return true;
+}
+
+namespace {
+std::mutex gStartMutex;
+int gStartCount = 0;
+ULONG_PTR gStartToken = 0;
+}  // namespace
+
+bool EnsureStarted(std::wstring* errorText) {
+    if (!EnsureApiLoaded(errorText)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(gStartMutex);
+    if (gStartCount > 0) {
+        ++gStartCount;
+        return true;
+    }
+    StartupInputValue input;
+    StartupOutputValue output;
+    ULONG_PTR token = 0;
+    if (GetApi().startup(&token, &input, &output) != kStatusOk) {
+        if (errorText) *errorText = L"GDI+ could not be initialised.";
+        return false;
+    }
+    gStartToken = token;
+    gStartCount = 1;
+    return true;
+}
+
+void ReleaseStarted() {
+    std::lock_guard<std::mutex> lock(gStartMutex);
+    if (gStartCount > 0 && --gStartCount == 0) {
+        GetApi().shutdown(gStartToken);
+        gStartToken = 0;
+    }
 }
 
 }  // namespace GdiPlusFlat

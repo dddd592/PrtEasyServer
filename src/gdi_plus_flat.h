@@ -99,6 +99,7 @@ struct Api {
     int(__stdcall* createBitmapFromScan0)(int, int, int, int, unsigned char*, void**);
     int(__stdcall* createHBITMAPFromBitmap)(void*, HBITMAP*, unsigned long);
     int(__stdcall* createFromHDC)(HDC, void**);
+    int(__stdcall* getImageGraphicsContext)(void*, void**);
     int(__stdcall* deleteGraphics)(void*);
     int(__stdcall* deleteFont)(void*);
     int(__stdcall* deleteFontFamily)(void*);
@@ -134,6 +135,16 @@ struct Api {
 // Loads Gdiplus.dll and resolves the entry points. Returns false when the
 // library is unusable; the reason is written to errorText.
 bool EnsureApiLoaded(std::wstring* errorText);
+
+// Reference-counted GdiplusStartup/Shutdown. Several code paths need GDI+
+// (the raster render pipeline, the label encoders' picture decoding) and they
+// may run in either order; a plain Startup/Shutdown pair inside one of them
+// would leave the other calling flat APIs on an uninitialised library. Every
+// user calls EnsureStarted before its GDI+ work and ReleaseStarted when done;
+// the library starts on the first call and shuts down when the count drops
+// back to zero.
+bool EnsureStarted(std::wstring* errorText);
+void ReleaseStarted();
 
 // Returns the resolved entry points. The library is loaded on first use.
 const Api& GetApi();
