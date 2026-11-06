@@ -25,6 +25,10 @@ struct AppConfig {
     int lpdPort = 515;
     // mDNS service advertisement so clients can auto-discover the printers.
     bool enableMdns = true;
+    // Shared secret for POST /api/print. Empty (default) keeps the API open
+    // on the LAN; when set, every print request must send the same value in
+    // the X-Print-Token header or it is rejected with 401.
+    std::wstring printApiToken;
 };
 
 class ConfigStore {

@@ -3,6 +3,7 @@
 #include <ws2tcpip.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -154,13 +155,49 @@ void SendQueueList(SOCKET socketHandle) {
     ::send(socketHandle, reply.data(), static_cast<int>(reply.size()), 0);
 }
 
+// RFC 1179 control files describe the data file on lines starting with a
+// data-file command code ('f', 'l', 'o', 'p', 'r', 't', 'v', 'c', 'd').
+// Many clients append the data file size as the final space-separated token
+// of that line. Returns the size in bytes, or 0 when no size is present
+// (the caller then falls back to reading until the connection closes).
+unsigned long long ParseDataFileSize(const std::string& control) {
+    static const char* const kDataFileCodes = "floprtvd";
+    std::size_t lineStart = 0;
+    while (lineStart < control.size()) {
+        std::size_t lineEnd = control.find('\n', lineStart);
+        if (lineEnd == std::string::npos) {
+            lineEnd = control.size();
+        }
+        const std::string line = control.substr(lineStart, lineEnd - lineStart);
+        lineStart = lineEnd + 1;
+        if (line.empty() || std::strchr(kDataFileCodes, line[0]) == nullptr) {
+            continue;
+        }
+        const std::size_t space = line.rfind(' ');
+        if (space == std::string::npos) {
+            continue;
+        }
+        const std::string tail = line.substr(space + 1);
+        if (tail.empty() || tail.find_first_not_of("0123456789") != std::string::npos) {
+            continue;
+        }
+        const unsigned long long value = std::strtoull(tail.c_str(), nullptr, 10);
+        if (value > 0) {
+            return value;
+        }
+    }
+    return 0;
+}
+
 // Handles a single LPD connection.
 void HandleLpdClient(SOCKET clientSocket) {
     // Bound every connection: stalled clients must not hold a thread
     // forever and payloads must not grow without limit.
-    const DWORD receiveTimeoutMs = 30000;
+    const DWORD socketTimeoutMs = 30000;
     ::setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&receiveTimeoutMs), sizeof(receiveTimeoutMs));
+                 reinterpret_cast<const char*>(&socketTimeoutMs), sizeof(socketTimeoutMs));
+    ::setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO,
+                 reinterpret_cast<const char*>(&socketTimeoutMs), sizeof(socketTimeoutMs));
     constexpr std::size_t kMaxPayloadBytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB
 
     char command = 0;
@@ -180,27 +217,46 @@ void HandleLpdClient(SOCKET clientSocket) {
             if (!ReadControlFile(clientSocket, &control)) {
                 break;
             }
-            std::vector<unsigned char> payload;
-            unsigned char chunk[8192] = {};
-            bool payloadTooLarge = false;
-            while (true) {
-                const int received = ::recv(clientSocket, reinterpret_cast<char*>(chunk), sizeof(chunk), 0);
-                if (received <= 0) {
-                    break;
-                }
-                if (payload.size() + static_cast<std::size_t>(received) > kMaxPayloadBytes) {
-                    payloadTooLarge = true;
-                    payload.clear();
-                    break;
-                }
-                payload.insert(payload.end(), chunk, chunk + received);
-            }
-            if (payloadTooLarge) {
+            LpdPrinterEntry entry;
+            if (!FindQueue(queueName, &entry)) {
                 ::send(clientSocket, "\x01", 1, 0);
                 break;
             }
-            LpdPrinterEntry entry;
-            if (!FindQueue(queueName, &entry)) {
+
+            std::vector<unsigned char> payload;
+            bool payloadFailed = false;
+            // P2-8: honour the declared data-file size when the control file
+            // carries one. Reading exactly that many bytes lets the server
+            // acknowledge (0x00) immediately afterwards; clients that wait
+            // for the ACK before closing no longer deadlock for 30 seconds
+            // with a server that was still waiting for their close.
+            const unsigned long long declaredSize = ParseDataFileSize(control);
+            if (declaredSize > 0) {
+                if (declaredSize > kMaxPayloadBytes) {
+                    payloadFailed = true;
+                } else {
+                    payload.resize(static_cast<std::size_t>(declaredSize));
+                    if (!ReadExact(clientSocket, reinterpret_cast<char*>(payload.data()), payload.size())) {
+                        payloadFailed = true;
+                    }
+                }
+            } else {
+                // Legacy path: no size in the control file, read until close.
+                unsigned char chunk[8192] = {};
+                while (true) {
+                    const int received = ::recv(clientSocket, reinterpret_cast<char*>(chunk), sizeof(chunk), 0);
+                    if (received <= 0) {
+                        break;
+                    }
+                    if (payload.size() + static_cast<std::size_t>(received) > kMaxPayloadBytes) {
+                        payloadFailed = true;
+                        payload.clear();
+                        break;
+                    }
+                    payload.insert(payload.end(), chunk, chunk + received);
+                }
+            }
+            if (payloadFailed) {
                 ::send(clientSocket, "\x01", 1, 0);
                 break;
             }
@@ -362,9 +418,12 @@ bool StartLpdListener(const std::vector<LpdPrinterEntry>& printers,
         return false;
     }
 
-    BOOL reuse = TRUE;
-    ::setsockopt(socketHandle, SOL_SOCKET, SO_REUSEADDR,
-                 reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    // SO_REUSEADDR on Windows would let a second process bind the same port
+    // and intercept print data; SO_EXCLUSIVEADDRUSE surfaces the conflict
+    // as a bind error instead (see printer_server.cpp for the full story).
+    const BOOL exclusive = TRUE;
+    ::setsockopt(socketHandle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                 reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
 
     sockaddr_in address{};
     address.sin_family = AF_INET;

@@ -1031,7 +1031,9 @@ void MainWindow::LoadConfigIntoUi() {
 }
 
 AppConfig MainWindow::CollectConfigFromUi(bool* ok, std::wstring* errorText) const {
-    AppConfig config;
+    // Start from the live config so fields the UI does not edit (for example
+    // the print API token) survive a UI save instead of being wiped.
+    AppConfig config = server_.GetConfigCopy();
     config.printers = ReadPrinterListView();
     config.webPort = ParsePortValue(GetWindowTextString(webPortEdit_), 80);
     config.language = localizer_.GetCurrentLanguage();

@@ -44,8 +44,10 @@ public:
     explicit PrinterServer(std::function<void(const std::wstring&)> logCallback = nullptr);
     ~PrinterServer();
 
-    // RAII helper defined in the .cpp; touches the in-flight job counters.
+    // RAII helpers defined in the .cpp; touch the job counters and the
+    // in-flight payload byte budget.
     friend class ScopedServerJob;
+    friend class ScopedJobBytes;
 
     AppConfig GetConfigCopy() const;
     void UpdateConfig(const AppConfig& config);
@@ -86,10 +88,16 @@ private:
     // In-flight worker accounting. Detached job threads touch members, the
     // log sink and the GDI stack, so Stop() must drain them before the
     // destructor tears down state and WSACleanup runs (the intermittent
-    // 0xC0000005 on shutdown was exactly this race).
-    void JobEnter();
+    // 0xC0000005 on shutdown was exactly this race). The same counter is the
+    // concurrency cap: accept loops acquire a slot (bounded by
+    // kMaxConcurrentJobs) before spawning a worker, so a flood of clients
+    // cannot exhaust threads or memory.
+    bool AcquireJobSlot();
     void JobLeave();
     void WaitForActiveJobs();
+    // Archives: enforce a total-size quota on %TEMP%\PrtEasyServer_jobs so
+    // years of diagnostic dumps cannot fill the disk.
+    void CleanupJobArchiveQuota() const;
     std::vector<PrinterConfigEntry> GetActivePrinters() const;
     int GetWebPort() const;
     std::vector<WebPrinterEntry> BuildWebEntries() const;
@@ -174,8 +182,11 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
     // Number of detached worker threads currently executing a job; joined by
-    // WaitForActiveJobs() during Stop().
+    // WaitForActiveJobs() during Stop() and capped by AcquireJobSlot().
     std::mutex jobCountMutex_;
     std::condition_variable jobCountCv_;
     int activeJobs_ = 0;
+    // Resident payload bytes of all in-flight jobs (RAW payloads + HTTP
+    // bodies). Capped so a LAN flood cannot exhaust memory.
+    std::atomic<long long> inFlightJobBytes_{0};
 };

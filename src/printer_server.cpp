@@ -243,6 +243,32 @@ bool SendAll(SOCKET socketHandle, const char* data, std::size_t size) {
 // vanished peer releases its thread instead of pinning it forever.
 const DWORD kSocketTimeoutMs = 30000;
 
+// Lowercases a narrow ASCII string for case-insensitive header comparisons.
+std::string ToLowerAsciiCopy(std::string value) {
+    for (char& ch : value) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return value;
+}
+
+// Concurrency cap across RAW + HTTP workers. 16 simultaneous jobs is far
+// above any realistic print load but stops a LAN flood from spawning
+// hundreds of threads or buffering gigabytes of payloads.
+constexpr std::size_t kMaxConcurrentJobs = 16;
+
+// Global budget for resident payload bytes across all in-flight jobs. The
+// per-connection cap is 256 MiB; without a global cap, N clients could
+// together pin N x 256 MiB of memory.
+constexpr long long kMaxInFlightJobBytes = 512LL * 1024LL * 1024LL;
+
+// Diagnostic archive quota in %TEMP%\PrtEasyServer_jobs.
+constexpr unsigned long long kJobArchiveQuotaBytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;  // 1 GiB
+
+// Disambiguates archive files written within the same second.
+std::atomic<unsigned> gJobArchiveSequence{0};
+
 // RAII socket ownership. Each accepted connection is owned by exactly one
 // handler; this removes the leak-on-early-return and double-close paths that
 // accumulated around the manual ::closesocket calls.
@@ -615,10 +641,12 @@ PrinterServer::~PrinterServer() {
     ::WSACleanup();
 }
 
-// RAII bookkeeping so Stop() knows a detached worker is using *this.
+// RAII bookkeeping so Stop() knows a detached worker is using *this. The
+// concurrency slot is acquired by the accept loop before the worker starts;
+// this guard only releases it when the worker finishes.
 class ScopedServerJob {
 public:
-    explicit ScopedServerJob(PrinterServer* server) : server_(server) { server_->JobEnter(); }
+    explicit ScopedServerJob(PrinterServer* server) : server_(server) {}
     ~ScopedServerJob() { server_->JobLeave(); }
     ScopedServerJob(const ScopedServerJob&) = delete;
     ScopedServerJob& operator=(const ScopedServerJob&) = delete;
@@ -626,9 +654,31 @@ private:
     PrinterServer* server_;
 };
 
-void PrinterServer::JobEnter() {
-    std::lock_guard<std::mutex> lock(jobCountMutex_);
+// RAII accounting of resident payload bytes for one in-flight job.
+class ScopedJobBytes {
+public:
+    ScopedJobBytes(PrinterServer* server, std::size_t bytes)
+        : server_(server), bytes_(static_cast<long long>(bytes)) {
+        server_->inFlightJobBytes_.fetch_add(bytes_, std::memory_order_relaxed);
+    }
+    ~ScopedJobBytes() { server_->inFlightJobBytes_.fetch_sub(bytes_, std::memory_order_relaxed); }
+    ScopedJobBytes(const ScopedJobBytes&) = delete;
+    ScopedJobBytes& operator=(const ScopedJobBytes&) = delete;
+private:
+    PrinterServer* server_;
+    long long bytes_;
+};
+
+bool PrinterServer::AcquireJobSlot() {
+    std::unique_lock<std::mutex> lock(jobCountMutex_);
+    while (!stopRequested_ && activeJobs_ >= kMaxConcurrentJobs) {
+        jobCountCv_.wait_for(lock, std::chrono::milliseconds(200));
+    }
+    if (stopRequested_) {
+        return false;
+    }
     ++activeJobs_;
+    return true;
 }
 
 void PrinterServer::JobLeave() {
@@ -637,6 +687,70 @@ void PrinterServer::JobLeave() {
         --activeJobs_;
     }
     jobCountCv_.notify_all();
+}
+
+void PrinterServer::CleanupJobArchiveQuota() const {
+    wchar_t tempRoot[MAX_PATH] = {};
+    if (::GetEnvironmentVariableW(L"TEMP", tempRoot, MAX_PATH) <= 0) {
+        return;
+    }
+    const std::wstring archiveDir = std::wstring(tempRoot) + L"\\PrtEasyServer_jobs";
+    const std::wstring pattern = archiveDir + L"\\job_*.prn";
+
+    struct ArchiveFile {
+        std::wstring path;
+        unsigned long long size = 0;
+        unsigned long long lastWrite = 0;  // FILETIME as scalar for sorting
+    };
+    std::vector<ArchiveFile> files;
+    WIN32_FIND_DATAW findData{};
+    HANDLE find = ::FindFirstFileW(pattern.c_str(), &findData);
+    if (find == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+        ArchiveFile file;
+        file.path = archiveDir + L"\\" + findData.cFileName;
+        file.size = (static_cast<unsigned long long>(findData.nFileSizeHigh) << 32) | findData.nFileSizeLow;
+        file.lastWrite = (static_cast<unsigned long long>(findData.ftLastWriteTime.dwHighDateTime) << 32) |
+                         findData.ftLastWriteTime.dwLowDateTime;
+        files.push_back(file);
+    } while (::FindNextFileW(find, &findData));
+    ::FindClose(find);
+
+    unsigned long long total = 0;
+    for (const ArchiveFile& file : files) {
+        total += file.size;
+    }
+    if (total <= kJobArchiveQuotaBytes) {
+        return;
+    }
+
+    // Oldest first, then delete until the directory is back inside the quota.
+    std::sort(files.begin(), files.end(),
+              [](const ArchiveFile& a, const ArchiveFile& b) { return a.lastWrite < b.lastWrite; });
+    unsigned long long deletedBytes = 0;
+    unsigned int deletedCount = 0;
+    for (const ArchiveFile& file : files) {
+        if (total <= kJobArchiveQuotaBytes) {
+            break;
+        }
+        if (::DeleteFileW(file.path.c_str())) {
+            total -= file.size;
+            deletedBytes += file.size;
+            ++deletedCount;
+        }
+    }
+    if (deletedCount > 0) {
+        Log(FormatString(UiText(L"Job archive cleanup removed %u file(s) (%u MiB) to keep the %u MiB quota.",
+                                L"\u4efb\u52d9\u7559\u6a94\u6e05\u7406\u522a\u9664 %u \u500b\u6a94\u6848\uff08%u MiB\uff09\uff0c\u4ee5\u7dad\u6301 %u MiB \u9650\u984d\u3002").c_str(),
+                         deletedCount,
+                         static_cast<unsigned int>(deletedBytes / (1024ULL * 1024ULL)),
+                         static_cast<unsigned int>(kJobArchiveQuotaBytes / (1024ULL * 1024ULL))));
+    }
 }
 
 void PrinterServer::WaitForActiveJobs() {
@@ -815,6 +929,13 @@ bool PrinterServer::EnsureFirewallPortRule(int port, const std::wstring& ruleNam
     command += ruleName;
     command += L"\" dir=in action=allow protocol=TCP localport=";
     command += std::to_wstring(port);
+    // Scope the rule to the local subnet: printers live on the same LAN
+    // segment, so this keeps the print ports reachable where they are used
+    // while the machine is not exposed on foreign/untrusted networks (a
+    // laptop on hotel Wi-Fi previously opened these ports to that network).
+    // The profile list stays "any" on purpose: office LANs classified as
+    // Public by Windows must keep working.
+    command += L" remoteip=localsubnet";
 
     DWORD exitCode = 0;
     std::wstring output;
@@ -929,6 +1050,10 @@ bool PrinterServer::Start() {
     }
 
     EnsureFirewallRules();
+
+    // Trim the diagnostic archive before serving traffic so a machine that
+    // has been running for years starts with a bounded %TEMP% footprint.
+    CleanupJobArchiveQuota();
 
     std::vector<std::unique_ptr<ListenerContext>> newListeners;
     auto cleanupNewListeners = [&newListeners]() {
@@ -1493,7 +1618,12 @@ void PrinterServer::RawAcceptLoop(ListenerContext* listener) {
 
         // An allocation or thread-creation failure inside this loop would
         // otherwise escape as an unhandled exception and terminate the whole
-        // server process; drop that one connection and keep listening.
+        // server process; drop that one connection and keep listening. The
+        // concurrency slot bounds how many jobs can be in flight at once.
+        if (!AcquireJobSlot()) {
+            ::closesocket(clientSocket);
+            break;
+        }
         RawClientJob* job = nullptr;
         try {
             job = new RawClientJob();
@@ -1502,6 +1632,7 @@ void PrinterServer::RawAcceptLoop(ListenerContext* listener) {
             job->printer = listener->printer;
             std::thread(&PrinterServer::HandleRawClientGuarded, this, job).detach();
         } catch (...) {
+            JobLeave();  // release the slot acquired above
             delete job;
             ::closesocket(clientSocket);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1621,6 +1752,18 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
         return;
     }
 
+    // Global memory budget: when too many payloads are already resident,
+    // drop this job instead of pushing the server past the cap. The count
+    // is released when this handler's byte guard goes out of scope.
+    if (inFlightJobBytes_.load(std::memory_order_relaxed) +
+            static_cast<long long>(data.size()) > kMaxInFlightJobBytes) {
+        Log(FormatString(L"Job from %s rejected: %u MiB of job payload is already in flight.",
+                         clientLabel.c_str(),
+                         static_cast<unsigned int>(kMaxInFlightJobBytes / (1024ULL * 1024ULL))));
+        return;
+    }
+    ScopedJobBytes jobBytesGuard(this, data.size());
+
     // Keep a copy of every received job for offline diagnosis (page-break
     // interpretation, raster quality, language detection). Render issues have
     // repeatedly required the exact payload to reproduce, so it is archived
@@ -1642,8 +1785,9 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
                 }
             }
             std::wstring archivePath = archiveDir + L"\\job_" +
-                FormatString(L"%04u%02u%02u_%02u%02u%02u_%s_%u.prn",
+                FormatString(L"%04u%02u%02u_%02u%02u%02u_%03u_%s_%u.prn",
                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                             gJobArchiveSequence.fetch_add(1) % 1000u,
                              safeName.c_str(), printer.port);
             const std::size_t kMaxDumpBytes = 16ULL * 1024ULL * 1024ULL;
             const std::size_t dumpBytes = std::min(data.size(), kMaxDumpBytes);
@@ -1656,6 +1800,8 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
                 Log(FormatString(L"Received job archived for diagnosis: %s (%u of %u bytes).",
                                  archivePath.c_str(), static_cast<unsigned>(dumpBytes),
                                  static_cast<unsigned>(data.size())));
+                // Keep the archive directory bounded; oldest files go first.
+                CleanupJobArchiveQuota();
             }
         }
     }
@@ -1742,9 +1888,18 @@ void PrinterServer::HttpAcceptLoop() {
                      reinterpret_cast<const char*>(&kSocketTimeoutMs), sizeof(kSocketTimeoutMs));
         ::setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO,
                      reinterpret_cast<const char*>(&kSocketTimeoutMs), sizeof(kSocketTimeoutMs));
+        bool slotAcquired = false;
         try {
+            if (!AcquireJobSlot()) {
+                ::closesocket(clientSocket);
+                break;
+            }
+            slotAcquired = true;
             std::thread(&PrinterServer::HandleHttpClientGuarded, this, clientSocket).detach();
         } catch (...) {
+            if (slotAcquired) {
+                JobLeave();  // release the slot acquired above
+            }
             ::closesocket(clientSocket);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -1788,7 +1943,7 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
     // Try-block locals are destroyed before the catch handlers run, so the
     // catch blocks below no longer close the socket themselves.
     ScopedSocketClose socketGuard(clientSocket);
-    const HttpRequestData requestData = ReadHttpRequestData(clientSocket);
+    HttpRequestData requestData = ReadHttpRequestData(clientSocket);
     if (requestData.head.empty()) {
         return;
     }
@@ -1816,6 +1971,42 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
             return;
         }
 
+        // P2-1: the print API makes the server parse arbitrary documents with
+        // PDFium/GDI+/GhostPDL, which is the program's real remote attack
+        // surface. Gate it with a shared token (when configured) and a
+        // same-origin check so a malicious web page cannot relay documents
+        // into the LAN through an internal user's browser (CSRF).
+        std::wstring expectedToken;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            expectedToken = config_.printApiToken;
+        }
+        if (!expectedToken.empty()) {
+            const std::string providedToken = GetHttpHeader(requestData.head, "X-Print-Token");
+            if (providedToken != WideToUtf8(expectedToken)) {
+                Log(L"Print API request rejected: missing or wrong X-Print-Token.");
+                SendHttpResponse(clientSocket, 401, "Unauthorized", "text/plain; charset=utf-8",
+                                 "A valid X-Print-Token header is required.");
+                return;
+            }
+        }
+        {
+            const std::string origin = GetHttpHeader(requestData.head, "Origin");
+            if (!origin.empty()) {
+                const std::string originAuthority = origin.find("://") == std::string::npos
+                                                        ? origin
+                                                        : origin.substr(origin.find("://") + 3);
+                const std::string host = GetHttpHeader(requestData.head, "Host");
+                if (ToLowerAsciiCopy(originAuthority) != ToLowerAsciiCopy(host)) {
+                    Log(FormatString(L"Print API request rejected: cross-origin request from %S.",
+                                     origin.c_str()));
+                    SendHttpResponse(clientSocket, 403, "Forbidden", "text/plain; charset=utf-8",
+                                     "Cross-origin print requests are not allowed.");
+                    return;
+                }
+            }
+        }
+
         std::vector<std::wstring> printerNames;
         for (const PrinterConfigEntry& printer : GetActivePrinters()) {
             printerNames.push_back(printer.printerName);
@@ -1823,11 +2014,22 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
 
         HttpPrintRequest printRequest;
         std::wstring errorText;
+        // Global memory budget (see HandleRawClientInner).
+        if (inFlightJobBytes_.load(std::memory_order_relaxed) +
+                static_cast<long long>(requestData.body.size()) > kMaxInFlightJobBytes) {
+            SendHttpResponse(clientSocket, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                             "The server is busy with other print jobs; retry later.");
+            return;
+        }
+        ScopedJobBytes httpBytesGuard(this, requestData.body.size());
         if (!ParseHttpPrintRequest(method, path, requestData.body, printerNames, &printRequest, &errorText)) {
             SendHttpResponse(clientSocket, 400, "Bad Request", "text/plain; charset=utf-8",
                              WideToUtf8(errorText));
             return;
         }
+        // The parsed vector now owns the payload; release the duplicate
+        // string copy so peak memory is one body instead of two.
+        std::string().swap(requestData.body);
 
         RenderJobOptions options;
         options.copies = printRequest.copies;

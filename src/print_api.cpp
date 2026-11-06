@@ -172,6 +172,28 @@ std::string BuildPrintersJson(const std::vector<std::wstring>& printerNames) {
     return json;
 }
 
+std::string GetHttpHeader(const std::string& headerBlock, const std::string& name) {
+    const std::string loweredName = ToLowerAscii(name);
+    std::size_t lineStart = headerBlock.find("\r\n");
+    while (lineStart != std::string::npos && lineStart + 2 < headerBlock.size()) {
+        std::size_t lineEnd = headerBlock.find("\r\n", lineStart + 2);
+        if (lineEnd == std::string::npos) {
+            lineEnd = headerBlock.size();
+        }
+        const std::string line = headerBlock.substr(lineStart + 2, lineEnd - lineStart - 2);
+        const std::size_t colon = line.find(':');
+        if (colon != std::string::npos &&
+            ToLowerAscii(Trim(line.substr(0, colon))) == loweredName) {
+            return Trim(line.substr(colon + 1));
+        }
+        lineStart = lineEnd;
+        if (lineEnd >= headerBlock.size()) {
+            break;
+        }
+    }
+    return std::string();
+}
+
 HttpRequestData ReadHttpRequestData(SOCKET socketHandle) {
     HttpRequestData result;
     // A stalled client must not hold the thread forever.

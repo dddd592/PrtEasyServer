@@ -57,3 +57,8 @@ struct HttpRequestData {
 };
 
 HttpRequestData ReadHttpRequestData(SOCKET socketHandle);
+
+// Case-insensitive lookup of a header value inside an HTTP header block
+// (as captured in HttpRequestData::head). Returns an empty string when the
+// header is absent. Used for the print API auth/CSRF checks.
+std::string GetHttpHeader(const std::string& headerBlock, const std::string& name);
