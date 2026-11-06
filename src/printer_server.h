@@ -5,7 +5,10 @@
 #include "driver_probe.h"
 #include "render_engine.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 
 struct PrinterDetails {
     std::wstring printerName;
@@ -40,6 +43,9 @@ class PrinterServer {
 public:
     explicit PrinterServer(std::function<void(const std::wstring&)> logCallback = nullptr);
     ~PrinterServer();
+
+    // RAII helper defined in the .cpp; touches the in-flight job counters.
+    friend class ScopedServerJob;
 
     AppConfig GetConfigCopy() const;
     void UpdateConfig(const AppConfig& config);
@@ -77,6 +83,13 @@ private:
 
     void Log(const std::wstring& message) const;
     std::wstring UiText(const std::wstring& english, const std::wstring& traditionalChinese) const;
+    // In-flight worker accounting. Detached job threads touch members, the
+    // log sink and the GDI stack, so Stop() must drain them before the
+    // destructor tears down state and WSACleanup runs (the intermittent
+    // 0xC0000005 on shutdown was exactly this race).
+    void JobEnter();
+    void JobLeave();
+    void WaitForActiveJobs();
     std::vector<PrinterConfigEntry> GetActivePrinters() const;
     int GetWebPort() const;
     std::vector<WebPrinterEntry> BuildWebEntries() const;
@@ -110,6 +123,9 @@ private:
     void HttpAcceptLoop();
     void HandleHttpClient(SOCKET clientSocket);
     void HandleHttpClientGuarded(SOCKET clientSocket);
+    // SEH frame separated from HandleHttpClientGuarded (C2712: the job
+    // counter guard needs unwinding, __try forbids it in the same function).
+    void HandleHttpClientSehRun(SOCKET clientSocket);
     void HandleHttpClientInner(SOCKET clientSocket);
     // Logs a structured-exception crash from the SEH wrappers without
     // creating C++ objects inside the __except block itself.
@@ -138,7 +154,14 @@ private:
 
     ConfigStore configStore_;
     mutable std::mutex configMutex_;
+    // Serialises driver-archive creation (slow, up to ~80 s) so concurrent
+    // web downloads do not race. Print jobs must NOT take this lock; they
+    // only read driverProfiles_ under driverProfilesMutex_ below.
     mutable std::mutex driverMutex_;
+    // Guards the per-printer driver capability profiles. Only ever held for
+    // a short map lookup/insert so AUTO-mode job routing never blocks on
+    // packaging or probing work.
+    mutable std::mutex driverProfilesMutex_;
     // Per-printer driver capability profiles, populated in Start() so AUTO mode
     // can resolve a concrete transport at job time without probing per request.
     std::map<std::wstring, DriverProfile> driverProfiles_;
@@ -150,4 +173,9 @@ private:
     std::thread driverThread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
+    // Number of detached worker threads currently executing a job; joined by
+    // WaitForActiveJobs() during Stop().
+    std::mutex jobCountMutex_;
+    std::condition_variable jobCountCv_;
+    int activeJobs_ = 0;
 };

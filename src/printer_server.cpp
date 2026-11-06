@@ -237,6 +237,30 @@ bool SendAll(SOCKET socketHandle, const char* data, std::size_t size) {
     return true;
 }
 
+// Inactivity timeout applied to every accepted connection in both directions.
+// With SO_SNDTIMEO each send() only has to make progress within this window,
+// so large downloads to a slow-but-alive client still complete, while a
+// vanished peer releases its thread instead of pinning it forever.
+const DWORD kSocketTimeoutMs = 30000;
+
+// RAII socket ownership. Each accepted connection is owned by exactly one
+// handler; this removes the leak-on-early-return and double-close paths that
+// accumulated around the manual ::closesocket calls.
+class ScopedSocketClose {
+public:
+    explicit ScopedSocketClose(SOCKET socketHandle) : socket_(socketHandle) {}
+    ~ScopedSocketClose() {
+        if (socket_ != INVALID_SOCKET) {
+            ::closesocket(socket_);
+        }
+    }
+    ScopedSocketClose(const ScopedSocketClose&) = delete;
+    ScopedSocketClose& operator=(const ScopedSocketClose&) = delete;
+    void release() { socket_ = INVALID_SOCKET; }
+private:
+    SOCKET socket_;
+};
+
 std::wstring GetRegistryStringValue(HKEY rootKey, const std::wstring& subKey, const std::wstring& valueName) {
     HKEY keyHandle = nullptr;
     if (::RegOpenKeyExW(rootKey, subKey.c_str(), 0, KEY_READ, &keyHandle) != ERROR_SUCCESS) {
@@ -591,6 +615,40 @@ PrinterServer::~PrinterServer() {
     ::WSACleanup();
 }
 
+// RAII bookkeeping so Stop() knows a detached worker is using *this.
+class ScopedServerJob {
+public:
+    explicit ScopedServerJob(PrinterServer* server) : server_(server) { server_->JobEnter(); }
+    ~ScopedServerJob() { server_->JobLeave(); }
+    ScopedServerJob(const ScopedServerJob&) = delete;
+    ScopedServerJob& operator=(const ScopedServerJob&) = delete;
+private:
+    PrinterServer* server_;
+};
+
+void PrinterServer::JobEnter() {
+    std::lock_guard<std::mutex> lock(jobCountMutex_);
+    ++activeJobs_;
+}
+
+void PrinterServer::JobLeave() {
+    {
+        std::lock_guard<std::mutex> lock(jobCountMutex_);
+        --activeJobs_;
+    }
+    jobCountCv_.notify_all();
+}
+
+void PrinterServer::WaitForActiveJobs() {
+    std::unique_lock<std::mutex> lock(jobCountMutex_);
+    if (activeJobs_ != 0) {
+        Log(FormatString(UiText(L"Waiting for %d active job(s) to finish before stopping.",
+                                L"正在等待 %d 個進行中的工作完成後停止。").c_str(),
+                         activeJobs_));
+        jobCountCv_.wait(lock, [this]() { return activeJobs_ == 0; });
+    }
+}
+
 AppConfig PrinterServer::GetConfigCopy() const {
     std::lock_guard<std::mutex> lock(configMutex_);
     return config_;
@@ -818,7 +876,9 @@ bool PrinterServer::Start() {
     // best-effort: failures leave a conservative profile and are logged, but
     // never block startup.
     {
-        std::lock_guard<std::mutex> lock(driverMutex_);
+        // driverProfilesMutex_ is only ever held for map operations; the
+        // slow probe work itself runs before the listeners accept traffic.
+        std::lock_guard<std::mutex> lock(driverProfilesMutex_);
         driverProfiles_.clear();
         for (const PrinterConfigEntry& printer : printers) {
             DriverProfile profile;
@@ -892,8 +952,14 @@ bool PrinterServer::Start() {
         if (listener->socketHandle == INVALID_SOCKET) {
             return false;
         }
-        BOOL reuse = TRUE;
-        ::setsockopt(listener->socketHandle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        // SO_REUSEADDR on Windows allows a second process to bind the same
+        // port and silently steal or split the traffic. A listener that is
+        // created fresh at startup does not need it; SO_EXCLUSIVEADDRUSE is
+        // the documented safe alternative and surfaces port conflicts as a
+        // bind error instead of a hijack.
+        const BOOL exclusive = TRUE;
+        ::setsockopt(listener->socketHandle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                     reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
         if (family == AF_INET6) {
             DWORD v6only = 1;
             ::setsockopt(listener->socketHandle, IPPROTO_IPV6, IPV6_V6ONLY,
@@ -961,8 +1027,9 @@ bool PrinterServer::Start() {
 
     httpSocket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (httpSocket_ != INVALID_SOCKET) {
-        BOOL reuse = TRUE;
-        ::setsockopt(httpSocket_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        const BOOL exclusive = TRUE;
+        ::setsockopt(httpSocket_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                     reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
 
         sockaddr_in httpAddr{};
         httpAddr.sin_family = AF_INET;
@@ -1066,6 +1133,11 @@ void PrinterServer::Stop() {
     }
     listeners_.clear();
 
+    // The accept loops are joined, so no new worker can start. In-flight jobs
+    // still reference this object (log sink, driver profiles, GDI state);
+    // draining them here is what makes Stop() and the destructor safe.
+    WaitForActiveJobs();
+
     if (driverThread_.joinable()) {
         driverThread_.join();
     }
@@ -1094,7 +1166,9 @@ std::wstring PrinterServer::GetWebUrl() const {
 std::wstring PrinterServer::ResolveEffectiveMode(const std::wstring& printerName, const std::vector<unsigned char>& data) const {
     DriverProfile profile;
     {
-        std::lock_guard<std::mutex> lock(driverMutex_);
+        // Short map read; never hold driverMutex_ (archive creation) here or
+        // one slow web download would stall every print job on the server.
+        std::lock_guard<std::mutex> lock(driverProfilesMutex_);
         auto it = driverProfiles_.find(printerName);
         if (it != driverProfiles_.end()) {
             profile = it->second;
@@ -1339,7 +1413,7 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
     {
         std::wstring labelDriverName;
         {
-            std::lock_guard<std::mutex> lock(driverMutex_);
+            std::lock_guard<std::mutex> lock(driverProfilesMutex_);
             auto it = driverProfiles_.find(printerName);
             if (it != driverProfiles_.end()) {
                 labelDriverName = it->second.driverName;
@@ -1410,6 +1484,13 @@ void PrinterServer::RawAcceptLoop(ListenerContext* listener) {
             continue;
         }
 
+        // Bound both directions immediately: a stalled or vanished client
+        // must release its worker thread instead of pinning it forever.
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&kSocketTimeoutMs), sizeof(kSocketTimeoutMs));
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO,
+                     reinterpret_cast<const char*>(&kSocketTimeoutMs), sizeof(kSocketTimeoutMs));
+
         // An allocation or thread-creation failure inside this loop would
         // otherwise escape as an unhandled exception and terminate the whole
         // server process; drop that one connection and keep listening.
@@ -1440,6 +1521,8 @@ void PrinterServer::HandleRawClientGuarded(RawClientJob* job) {
     if (job == nullptr) {
         return;
     }
+    // Counts this worker as active so Stop() drains it before teardown.
+    ScopedServerJob jobGuard(this);
 #ifdef _MSC_VER
     HandleRawClientSehRun(job);
 #else
@@ -1455,8 +1538,11 @@ void PrinterServer::HandleRawClientSehRun(RawClientJob* job) {
     __try {
         HandleRawClientInner(job->clientSocket, job->clientAddress, job->printer);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // No closesocket here: the inner handler owns the socket via RAII on
+        // normal paths, and after a crash the handle value may already have
+        // been recycled - closing it could kill an unrelated connection.
+        // One leaked socket in a crash path is the cheaper failure mode.
         ReportSehCrash(this, L"Print connection", ::GetExceptionCode());
-        ::closesocket(job->clientSocket);
     }
 }
 #endif
@@ -1466,6 +1552,8 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
     // This runs on a detached thread: an unhandled exception here would call
     // std::terminate and take the whole server down. Everything is guarded.
     try {
+    // Single owner for the socket: exactly one close on every exit path.
+    ScopedSocketClose socketGuard(clientSocket);
     char addressBuffer[64] = {};
     if (clientAddress.ss_family == AF_INET6) {
         const sockaddr_in6* v6 = reinterpret_cast<const sockaddr_in6*>(&clientAddress);
@@ -1482,10 +1570,11 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
                      printer.port));
 
     // Bound every connection: a stalled client must not hold a thread
-    // forever, and an unbounded payload must not exhaust memory.
-    const DWORD receiveTimeoutMs = 30000;
+    // forever, and an unbounded payload must not exhaust memory. The accept
+    // loop already installed the timeouts; this is kept as belt-and-braces
+    // for any path that reaches the handler without them.
     ::setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&receiveTimeoutMs), sizeof(receiveTimeoutMs));
+                 reinterpret_cast<const char*>(&kSocketTimeoutMs), sizeof(kSocketTimeoutMs));
 
     constexpr std::size_t kMaxJobBytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB
     std::vector<unsigned char> data;
@@ -1516,6 +1605,7 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
     }
 
     ::closesocket(clientSocket);
+    socketGuard.release();  // explicit close above; the guard must not close again
 
     if (receiveTimedOut) {
         Log(FormatString(UiText(L"Receive timeout after %u bytes from %s; the job was discarded.",
@@ -1646,6 +1736,12 @@ void PrinterServer::HttpAcceptLoop() {
             }
             continue;
         }
+        // Bound both directions (see RawAcceptLoop): HTTP request bodies and
+        // driver-archive downloads must not hold a thread forever.
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&kSocketTimeoutMs), sizeof(kSocketTimeoutMs));
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO,
+                     reinterpret_cast<const char*>(&kSocketTimeoutMs), sizeof(kSocketTimeoutMs));
         try {
             std::thread(&PrinterServer::HandleHttpClientGuarded, this, clientSocket).detach();
         } catch (...) {
@@ -1656,17 +1752,29 @@ void PrinterServer::HttpAcceptLoop() {
 }
 
 void PrinterServer::HandleHttpClientGuarded(SOCKET clientSocket) {
+    // Counts this worker as active so Stop() drains it before teardown.
+    // The SEH frame lives in HandleHttpClientSehRun: a __try in this function
+    // would trip C2712 because ScopedServerJob needs unwinding.
+    ScopedServerJob jobGuard(this);
+    HandleHttpClientSehRun(clientSocket);
+}
+
 #ifdef _MSC_VER
+void PrinterServer::HandleHttpClientSehRun(SOCKET clientSocket) {
     __try {
         HandleHttpClientInner(clientSocket);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // No closesocket here (see HandleRawClientSehRun): the inner handler
+        // owns the socket via RAII, and closing a possibly recycled handle
+        // after a crash is worse than leaking one.
         ReportSehCrash(this, L"HTTP request", ::GetExceptionCode());
-        ::closesocket(clientSocket);
     }
-#else
-    HandleHttpClientInner(clientSocket);
-#endif
 }
+#else
+void PrinterServer::HandleHttpClientSehRun(SOCKET clientSocket) {
+    HandleHttpClientInner(clientSocket);
+}
+#endif
 
 void PrinterServer::HandleHttpClient(SOCKET clientSocket) {
     HandleHttpClientGuarded(clientSocket);
@@ -1676,9 +1784,12 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
     // Detached thread: swallow any exception so a single bad request can
     // never terminate the whole server.
     try {
+    // Single owner for the socket: exactly one close on every exit path.
+    // Try-block locals are destroyed before the catch handlers run, so the
+    // catch blocks below no longer close the socket themselves.
+    ScopedSocketClose socketGuard(clientSocket);
     const HttpRequestData requestData = ReadHttpRequestData(clientSocket);
     if (requestData.head.empty()) {
-        ::closesocket(clientSocket);
         return;
     }
 
@@ -1697,13 +1808,11 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
         if (method != "POST") {
             SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8",
                              "Only POST is supported by /api/print");
-            ::closesocket(clientSocket);
             return;
         }
         if (requestData.chunked) {
             SendHttpResponse(clientSocket, 411, "Length Required", "text/plain; charset=utf-8",
                              "Chunked request bodies are not supported. Send Content-Length.");
-            ::closesocket(clientSocket);
             return;
         }
 
@@ -1717,7 +1826,6 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
         if (!ParseHttpPrintRequest(method, path, requestData.body, printerNames, &printRequest, &errorText)) {
             SendHttpResponse(clientSocket, 400, "Bad Request", "text/plain; charset=utf-8",
                              WideToUtf8(errorText));
-            ::closesocket(clientSocket);
             return;
         }
 
@@ -1737,7 +1845,6 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
                              printRequest.printerName.c_str(), renderError.c_str()));
             SendHttpResponse(clientSocket, 500, "Internal Server Error", "text/plain; charset=utf-8",
                              WideToUtf8(renderError));
-            ::closesocket(clientSocket);
             return;
         }
 
@@ -1745,7 +1852,6 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
                          printRequest.printerName.c_str(),
                          static_cast<unsigned int>(printRequest.body.size())));
         SendHttpResponse(clientSocket, 200, "OK", "text/plain; charset=utf-8", "OK");
-        ::closesocket(clientSocket);
         return;
     }
 
@@ -1756,13 +1862,11 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
         }
         SendHttpResponse(clientSocket, 200, "OK", "application/json; charset=utf-8",
                          BuildPrintersJson(printerNames));
-        ::closesocket(clientSocket);
         return;
     }
 
     if (method != "GET") {
         SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8", "Only GET is supported");
-        ::closesocket(clientSocket);
         return;
     }
 
@@ -1771,7 +1875,6 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
     if (path == "/" || path == "/index.html") {
         const std::string body = RenderWebPage();
         SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
-        ::closesocket(clientSocket);
         return;
     }
 
@@ -1787,7 +1890,6 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
                 headers.push_back({"Content-Disposition", "attachment; filename=\"" + MakeAsciiDownloadName(batchName) +
                                                       "\"; filename*=UTF-8''" + UrlEncode(WideToUtf8(batchName))});
                 SendHttpResponse(clientSocket, 200, "OK", "application/octet-stream", body, headers);
-                ::closesocket(clientSocket);
                 return;
             }
         }
@@ -1806,19 +1908,15 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
                 } else {
                     SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", WideToUtf8(errorText.empty() ? L"Driver package unavailable." : errorText));
                 }
-                ::closesocket(clientSocket);
                 return;
             }
         }
     }
 
     SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", "Not found");
-    ::closesocket(clientSocket);
     } catch (const std::exception& error) {
-        ::closesocket(clientSocket);
         Log(std::wstring(L"HTTP request handler aborted: ") + Utf8ToWide(error.what()));
     } catch (...) {
-        ::closesocket(clientSocket);
         Log(L"HTTP request handler aborted by an unknown exception.");
     }
 }
