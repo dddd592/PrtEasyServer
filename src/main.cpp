@@ -6,6 +6,19 @@
     "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int showCommand) {
+    // Single-instance guard: a second copy would only fail later with a
+    // confusing "bind RAW port failed" error because the first instance
+    // already owns the ports (SO_EXCLUSIVEADDRUSE). Fail fast instead.
+    HANDLE instanceGuard = ::CreateMutexW(nullptr, TRUE, L"Global\\PrtEasyServer-Custom.SingleInstance");
+    if (instanceGuard != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+        ::MessageBoxW(nullptr,
+                      L"PrtEasyServer 已经在运行，请使用任务栏托盘图标操作。\n"
+                      L"PrtEasyServer is already running. Use the tray icon instead.",
+                      kAppName, MB_ICONWARNING | MB_OK);
+        ::CloseHandle(instanceGuard);
+        return 0;
+    }
+
     INITCOMMONCONTROLSEX controls{};
     controls.dwSize = sizeof(controls);
     controls.dwICC = ICC_WIN95_CLASSES | ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_LINK_CLASS;
