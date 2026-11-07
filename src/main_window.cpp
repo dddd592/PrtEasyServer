@@ -488,11 +488,6 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                         OpenUrlInBrowser(L"https://github.com/dddd592/PrtEasyServer");
                     }
                     break;
-                case IdAboutForkLink:
-                    if (HIWORD(wParam) == STN_CLICKED) {
-                        OpenUrlInBrowser(L"https://github.com/Terence0816/Windows-PrtEasyServer");
-                    }
-                    break;
                 case IdMinimizeToTrayCheck:
                     minimizeToTray_ = (::SendMessageW(minimizeToTrayCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     break;
@@ -516,7 +511,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             HDC dc = reinterpret_cast<HDC>(wParam);
             HWND control = reinterpret_cast<HWND>(lParam);
             HWND parent = ::GetParent(control);
-            if (control == aboutGithubLink_ || control == aboutLegacy2Link_) {
+            if (control == aboutGithubLink_) {
                 ::SetBkMode(dc, TRANSPARENT);
                 ::SetBkColor(dc, ::GetSysColor(COLOR_BTNFACE));
                 ::SetTextColor(dc, RGB(0, 102, 204));
@@ -550,7 +545,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_CTLCOLORBTN:
             return reinterpret_cast<LRESULT>(::GetSysColorBrush(COLOR_BTNFACE));
         case WM_SETCURSOR:
-            if (reinterpret_cast<HWND>(wParam) == aboutGithubLink_ || reinterpret_cast<HWND>(wParam) == aboutLegacy2Link_) {
+            if (reinterpret_cast<HWND>(wParam) == aboutGithubLink_) {
                 HCURSOR hand = ::LoadCursorW(nullptr, IDC_HAND);
                 if (hand != nullptr) {
                     ::SetCursor(hand);
@@ -751,9 +746,8 @@ void MainWindow::CreateSettingsPageControls() {
                                          0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdAboutGithubLink), instance_, nullptr);
     aboutLegacyHeaderStatic_ = CreateLabel(settingsPage_, L"");
     aboutLegacyUrlStatic_ = CreateLabel(settingsPage_, L"");
-    aboutLegacy2Link_ = ::CreateWindowExW(0, L"STATIC", L"",
-                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | SS_NOTIFY,
-                                          0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdAboutForkLink), instance_, nullptr);
+    // Plain text (not clickable): this fork URL is informational only.
+    aboutLegacy2Link_ = CreateLabel(settingsPage_, L"");
     aboutSummaryStatic_ = CreateLabel(settingsPage_, L"", SS_LEFT);
 
     for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, enableLpdCheck_, lpdPortLabel_, lpdPortEdit_, enableMdnsCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_,
@@ -763,7 +757,6 @@ void MainWindow::CreateSettingsPageControls() {
     }
     if (linkFont_ != nullptr) {
         ::SendMessageW(aboutGithubLink_, WM_SETFONT, reinterpret_cast<WPARAM>(linkFont_), TRUE);
-        ::SendMessageW(aboutLegacy2Link_, WM_SETFONT, reinterpret_cast<WPARAM>(linkFont_), TRUE);
     }
 
     ::SendMessageW(printerCombo_, CB_SETMINVISIBLE, 12, 0);
@@ -927,7 +920,7 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(aboutTitleStatic_, chineseUi
         ? (traditionalChinese ? L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668" : L"PrtEasyServer - Windows 网络打印服务器")
         : L"PrtEasyServer - Windows Network Print Server");
-    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.1" : L"版本 2.1") : L"Version 2.1");
+    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.2" : L"版本 2.2") : L"Version 2.2");
     ::SetWindowTextW(aboutGithubLabelStatic_, L"GitHub:");
     ::SetWindowTextW(aboutGithubLink_, L"https://github.com/dddd592/PrtEasyServer");
     ::SetWindowTextW(aboutLegacyHeaderStatic_, chineseUi ? (traditionalChinese ? L"\u57fa\u65bc PrinterOne \u548c Windows-PrtEasyServer \u4fee\u6539\uff1a" : L"基于 PrinterOne 和 Windows-PrtEasyServer 修改：") : L"Based on PrinterOne and Windows-PrtEasyServer:");
