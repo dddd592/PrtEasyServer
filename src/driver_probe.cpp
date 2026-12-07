@@ -150,8 +150,13 @@ bool ProbeDriverProfile(const std::wstring& printerName, DriverProfile* out, std
         profile.isXpsCapable = ContainsCaseInsensitive(name, L"xps") ||
                                ContainsCaseInsensitive(name, L"class driver");
         // Host-based: driver present but exposes no page-description language.
-        profile.isHostBased = (profile.emfCompliant == 0 || pclmRasterDriver) &&
-                              !profile.isPostScript && !profile.isPcl && !profile.isXpsCapable;
+        // CAPT drivers are host-based by definition (private raster stream);
+        // many report an unknown EMF capability (-1), so the name heuristic
+        // alone would misclassify them as Generic and route client PCL/PS
+        // payloads verbatim to a driver that cannot interpret them.
+        profile.isHostBased = profile.isCaptClass ||
+                              ((profile.emfCompliant == 0 || pclmRasterDriver) &&
+                               !profile.isPostScript && !profile.isPcl && !profile.isXpsCapable);
     }
 
     ::ClosePrinter(printerHandle);
