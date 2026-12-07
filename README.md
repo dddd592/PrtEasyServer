@@ -2,7 +2,7 @@
 
 Native C++ Windows RAW 9100 Network Print Server and TCP/IP Printer Server for local USB printers and Windows-installed printers.
 
-[![Releases](https://img.shields.io/badge/Releases-v2.1.0.0-blue)](https://github.com/dddd592/PrtEasyServer/releases) | [Upstream](https://github.com/Terence0816/Windows-PrtEasyServer) | [MIT License](./LICENSE)
+[![Releases](https://img.shields.io/badge/Releases-v2.3.0.0-blue)](https://github.com/dddd592/PrtEasyServer/releases) | [Upstream](https://github.com/Terence0816/Windows-PrtEasyServer) | [MIT License](./LICENSE)
 
 English | [繁體中文](#zh-tw) | [简体中文](#zh-cn)
 
@@ -15,10 +15,15 @@ This repository (`dddd592/PrtEasyServer`) is an **enhanced fork** of [Terence081
 Based on upstream v2.1.0.0, this build adds:
 
 - **AUTO print mode** — per-queue automatic RAW / XPS / RENDER selection backed by driver probing and payload sniffing (see below).
+- **GhostPDL rasterisation engine (optional)** — PCL and PostScript payloads sent to host-based queues (GDI / Canon CAPT drivers that cannot consume native PDL) are rasterised server-side through GhostPDL (Ghostscript / gpcl6) and submitted as bitmaps through the queue's own driver. Blank trailing pages are filtered, engine diagnostics are logged.
+- **Canon CAPT printer support** — CAPT-class drivers are detected automatically (including real-world drivers such as the Canon LBP2900 whose spooler metadata contains no literal "CAPT", identified instead by `.XPD`/`.UPD` data files and `CN*` language monitors). Driver packaging is skipped for them; the generated client installer installs a Windows inbox class driver (Microsoft PS Class Driver → PCL6 Class Driver → MS Publisher Imagesetter) instead, and the web page hides the driver-package button for CAPT queues with an explanatory note.
+- **IPv6 dual-stack listeners** — the RAW print ports and the web/HTTP API listen on IPv6 (`::`) in addition to IPv4, so clients can connect by hostname over either family.
+- **Single-instance guard** — a named mutex prevents accidental second launches that used to cause RAW port bind failures.
 - **Android-friendly mDNS** — dual `_pdl-datastream._tcp` + `_printer._tcp` advertisements, RFC 6763 compliant FQDN names, multicast interface pinning, and an independent on/off switch in the settings page.
 - **Hardened LPD listener** — real success/failure acknowledgements, payload limits, receive timeouts, an automatically created firewall rule, and a fix for the UI freeze when stopping the service.
 - **Stability hardening** — structured-exception (SEH) guards around every client handler keep the server alive on driver faults; full driver DEVMODE buffers are preserved (fixes an access violation in `CreateDCW`); PDFium rendering is serialized with a mutex; 256 MiB payload/page budgets and 30 second receive timeouts on all listeners.
 - **Self-healing installer BAT** — re-running the generated installer rebinds an existing queue/port to the current address and port numbers instead of skipping.
+- **Operational niceties** — received jobs are archived to `%TEMP%\PrtEasyServer_jobs` (16 MiB cap) for offline diagnosis, the raster diagnostic dump is cleaned up after 7 days, and the startup log is slimmer (one line per RAW port covering both address families).
 - **Simplified Chinese (`zh-cn`) as a built-in UI language**, persistent UTF-8 log file with 5 MiB rotation, and XPS/OpenXPS package submission through the Windows XPS Print API (from the earlier custom build line).
 
 This is a source build, not a prebuilt EXE — see [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md) for the Windows 10 x64 build path.
@@ -176,6 +181,34 @@ its complete source code. PDFium avoids that entirely.
 
 ## Version History
 
+### v2.3.0.0 (this fork)
+
+- Canon CAPT-class printers are detected and handled end to end: driver
+  packaging is skipped for them, the client installer falls back to Windows
+  inbox class drivers, and native PCL/PS payloads are rasterised server-side
+  through the CAPT driver's GDI path instead of being forwarded verbatim.
+  Real-world CAPT drivers that hide their class (no literal "CAPT" in the
+  spooler metadata) are recognised by their `.XPD`/`.UPD` data files and
+  `CN*` language monitors.
+- PostScript payloads wrapped in PJL are routed to the Ghostscript engine
+  instead of the PCL engine (the Microsoft PS Class Driver emits
+  PJL-wrapped PostScript, which the PCL engine used to rasterise as literal
+  source text).
+- Version numbering bumped to 2.3.0.
+
+### v2.2.0.0 (this fork)
+
+- GhostPDL engine for server-side PCL/PostScript rasterisation on
+  host-based queues, with blank-page filtering and engine diagnostics.
+- IPv6 dual-stack listeners for the RAW ports and the web/HTTP API.
+- Single-instance enforcement via a named mutex (second launches exit with
+  a bilingual notice).
+- Render diagnostic dump older than 7 days is removed automatically; the
+  startup log is slimmed down (one line per RAW port, merged web line, a
+  single driver-packaging summary line).
+- The fork URL on the About page is shown as plain text instead of a
+  clickable link.
+
 ### v2.1.0.0 (this fork)
 
 Beyond upstream v2.1.0.0:
@@ -245,15 +278,18 @@ Beyond upstream v2.1.0.0:
 ## Highlights
 
 - Native C++ x64 main application
-- RAW 9100 printer sharing over TCP/IP
+- RAW 9100 printer sharing over TCP/IP (IPv4 + IPv6)
 - Per-printer print modes: RAW / XPS / RENDER / AUTO
+- GhostPDL rasterisation of PCL/PostScript for host-based and Canon CAPT queues
+- CAPT-aware client installer (auto-fallback to Windows inbox class drivers)
 - PDF, image and text rendering through the queue's own driver (PDFium + GDI+)
-- HTTP print API (`POST /api/print`) for driverless clients
+- HTTP print API (`POST /api/print`) for driverless clients, dual-stack IPv6
 - mDNS (Bonjour) discovery with `_pdl-datastream._tcp` + `_printer._tcp`
 - Optional LPD listener (RFC 1179) for legacy clients
 - Built-in setup web page
 - Automatic installer BAT generation (self-healing on re-run)
 - Driver package download and installation flow
+- Single-instance guard
 - Windows 7 / 10 / 11 support
 - No Python Runtime dependency in the main application
 - Custom language file support through external `.txt` files
@@ -320,7 +356,7 @@ and RAW/PCL/PostScript printing keeps working, only PDF rendering is disabled
 
 ## Search Keywords
 
-Windows RAW 9100 print server, native C++ print server, TCP/IP printer server, Windows network print server, local USB printer sharing, IP printer setup, no SMB printer sharing, AUTO print mode, PDF printing PDFium, Bonjour mDNS printer discovery, LPD RFC 1179, HTTP print API, custom language txt, Win32 print server
+Windows RAW 9100 print server, native C++ print server, TCP/IP printer server, Windows network print server, local USB printer sharing, IP printer setup, no SMB printer sharing, AUTO print mode, Canon CAPT printer sharing, IPv6 dual-stack print server, PDF printing PDFium, GhostPDL PCL PostScript rasterisation, Bonjour mDNS printer discovery, LPD RFC 1179, HTTP print API, custom language txt, Win32 print server
 
 ## Credits
 
@@ -345,13 +381,32 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 本儲存庫是 [Terence0816/Windows-PrtEasyServer](https://github.com/Terence0816/Windows-PrtEasyServer)（v2.1.0.0）的強化分支，在上游基礎上新增：
 
 - **AUTO 自動列印模式**：啟動時探測每個佇列的驅動程式，列印時依內容嗅探，自動在 RAW / XPS / RENDER 之間選擇（原生 PDL 位元流一律 RAW，其餘走 RENDER 由驅動程式轉換）。
+- **GhostPDL 點陣化引擎（可選）**：送到主機渲染型佇列（GDI / Canon CAPT 等無法直接消費原生 PDL 的驅動）的 PCL / PostScript 負載，由 GhostPDL（Ghostscript / gpcl6）在伺服器端點陣化成點陣圖後再經佇列自身驅動程式提交；自動過濾空白尾頁，並記錄引擎診斷資訊。
+- **Canon CAPT 印表機支援**：自動辨識 CAPT 類驅動程式（包括真實機種如 Canon LBP2900——其 spooler 元資料不含字面 "CAPT"，改以 `.XPD`/`.UPD` 資料檔與 `CN*` 語言監視器特徵辨識）。此類佇列跳過驅動封裝；用戶端安裝腳本改為自動安裝 Windows 內建類別驅動（Microsoft PS Class Driver → PCL6 Class Driver → MS Publisher Imagesetter），網頁對 CAPT 佇列隱藏驅動包按鈕並顯示說明。
+- **IPv6 雙棧監聽**：RAW 列印連接埠與網頁 / HTTP API 除 IPv4 外同步監聽 IPv6（`::`），用戶端可用主機名稱經任一位址族連線。
+- **單一執行個體守護**：以命名互斥量防止重複啟動（過去會造成 RAW 連接埠綁定失敗）。
 - **安卓友善的 mDNS**：同時公告 `_pdl-datastream._tcp` 與 `_printer._tcp` 兩種服務，名稱符合 RFC 6763 規範（Android NSD / Mopria 必需），組播鎖定實體網卡避免被 VPN 虛擬網卡吞掉，並可在設定頁獨立開關。
 - **強化的 LPD 監聽**：真實的成功/失敗回執、負載上限、接收逾時、自動建立防火牆規則，並修復停止服務時介面凍結的問題。
 - **穩定性強化**：所有用戶端處理常式加上 SEH 結構化異常防護（驅動程式故障時伺服器不再消失）、保留完整 DEVMODE 驅動緩衝區（修復 `CreateDCW` 存取違規）、PDFium 渲染互斥鎖、256 MiB / 30 秒資源上限。
 - **自癒式安裝 BAT**：重複執行安裝腳本會自動把既有佇列與連接埠重新綁定到目前的位址與埠號。
+- **維運細節**：收到的列印工作封存到 `%TEMP%\PrtEasyServer_jobs`（上限 16 MiB）供離線診斷；渲染診斷轉儲超過 7 天自動清理；啟動日誌精簡（每個 RAW 埠一行涵蓋兩個位址族）。
 - **內建簡體中文介面**、UTF-8 記錄檔輪轉、XPS/OpenXPS 封包透過 Windows XPS 列印 API 提交。
 
 ## 版本更新紀錄
+
+### v2.3.0.0（本分支）
+
+- Canon CAPT 類印表機端到端支援：自動辨識並跳過驅動封裝、用戶端安裝腳本自動改用 Windows 內建類別驅動、原生 PCL/PS 負載改經 CAPT 驅動的 GDI 路徑由伺服器端渲染，不再原樣轉發。真實機種元資料不含 "CAPT" 字樣時，以 `.XPD`/`.UPD` 資料檔與 `CN*` 語言監視器特徵辨識。
+- PJL 包裹的 PostScript 負載改送 Ghostscript 引擎而非 PCL 引擎（Microsoft PS Class Driver 輸出即為 PJL 包裹的 PostScript，過去會被 PCL 引擎當成原始碼文字點陣化）。
+- 版本號調升至 2.3.0。
+
+### v2.2.0.0（本分支）
+
+- GhostPDL 引擎：主機渲染型佇列的 PCL/PostScript 伺服器端點陣化，含空白頁過濾與引擎診斷。
+- RAW 連接埠與網頁 / HTTP API 的 IPv6 雙棧監聽。
+- 命名互斥量單一執行個體守護（重複啟動時彈出雙語提示並退出）。
+- 渲染診斷轉儲超過 7 天自動清理；啟動日誌精簡（每個 RAW 埠一行、網頁資訊合併、驅動封裝彙總一行）。
+- 關於頁的分支 URL 改為純文字顯示，不再做成超連結。
 
 ### v2.1.0.0（本分支）
 
@@ -403,15 +458,18 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 ## 功能特色
 
 - 原生 C++ x64 主程式
-- RAW 9100 TCP/IP 印表機分享
+- RAW 9100 TCP/IP 印表機分享（IPv4 + IPv6）
 - 每台印表機獨立列印模式：RAW / XPS / RENDER / AUTO
+- GhostPDL 點陣化：主機渲染型與 Canon CAPT 佇列的 PCL/PostScript 伺服器端渲染
+- CAPT 感知用戶端安裝腳本（自動改用 Windows 內建類別驅動）
 - PDF、圖片與文字經佇列自身驅動程式渲染（PDFium + GDI+）
-- HTTP 列印 API（`POST /api/print`），用戶端免驅動程式
+- HTTP 列印 API（`POST /api/print`），用戶端免驅動程式，支援 IPv6
 - mDNS (Bonjour) 自動探索，含 `_pdl-datastream._tcp` 與 `_printer._tcp`
 - 可選 LPD 監聽器（RFC 1179）
 - 內建安裝設定網頁
 - 自動產生安裝 BAT（重複執行自動重綁）
 - 驅動程式下載與安裝流程
+- 單一執行個體守護
 - 支援 Windows 7 / 10 / 11
 - 主程式不再依賴 Python Runtime
 - 支援外部 `.txt` 自定義語言檔
@@ -477,7 +535,7 @@ PrtEasyServer\
 
 ## 搜尋關鍵字
 
-Windows RAW 9100 印表機伺服器、C++ 印表機伺服器、TCP/IP 印表機伺服器、Windows 網路印表機伺服器、USB 印表機分享、IP 印表機安裝、AUTO 自動列印模式、PDF 列印 PDFium、Bonjour mDNS 印表機探索、LPD RFC 1179、HTTP 列印 API、自定義語言 txt、無 SMB 分享、Win32 印表機分享
+Windows RAW 9100 印表機伺服器、C++ 印表機伺服器、TCP/IP 印表機伺服器、Windows 網路印表機伺服器、USB 印表機分享、IP 印表機安裝、AUTO 自動列印模式、Canon CAPT 印表機分享、IPv6 雙棧列印伺服器、PDF 列印 PDFium、GhostPDL PCL PostScript 點陣化、Bonjour mDNS 印表機探索、LPD RFC 1179、HTTP 列印 API、自定義語言 txt、無 SMB 分享、Win32 印表機分享
 
 ## 原作與致謝
 
@@ -502,13 +560,32 @@ PrtEasyServer 现已改为原生 C++ 版本，是一个 Windows RAW 9100 网络�
 本仓库是 [Terence0816/Windows-PrtEasyServer](https://github.com/Terence0816/Windows-PrtEasyServer)（v2.1.0.0）的强化分支，在上游基础上新增：
 
 - **AUTO 自动打印模式**：启动时探测每个队列的驱动程序，打印时按内容嗅探，自动在 RAW / XPS / RENDER 之间选择（原生 PDL 字节流一律 RAW，其余走 RENDER 由驱动程序转换）。
+- **GhostPDL 栅格化引擎（可选）**：发送到主机渲染型队列（GDI / Canon CAPT 等无法直接消费原生 PDL 的驱动）的 PCL / PostScript 载荷，由 GhostPDL（Ghostscript / gpcl6）在服务器端栅格化为位图后再经队列自身驱动程序提交；自动过滤空白尾页，并记录引擎诊断信息。
+- **Canon CAPT 打印机支持**：自动识别 CAPT 类驱动程序（包括真实机型如 Canon LBP2900——其 spooler 元数据不含字面 "CAPT"，改以 `.XPD`/`.UPD` 数据文件与 `CN*` 语言监视器特征识别）。此类队列跳过驱动封装；客户端安装脚本改为自动安装 Windows 内置类驱动（Microsoft PS Class Driver → PCL6 Class Driver → MS Publisher Imagesetter），网页对 CAPT 队列隐藏驱动包按钮并显示说明。
+- **IPv6 双栈监听**：RAW 打印端口与网页 / HTTP API 除 IPv4 外同步监听 IPv6（`::`），客户端可用主机名经任一地址族连接。
+- **单实例守护**：以命名互斥量防止重复启动（过去会造成 RAW 端口绑定失败）。
 - **安卓友好的 mDNS**：同时公告 `_pdl-datastream._tcp` 与 `_printer._tcp` 两种服务，名称符合 RFC 6763 规范（Android NSD / Mopria 必需），组播锁定物理网卡避免被 VPN 虚拟网卡吞掉，并可在设置页独立开关。
 - **强化的 LPD 监听**：真实的成功/失败回执、负载上限、接收超时、自动创建防火墙规则，并修复停止服务时界面冻结的问题。
 - **稳定性强化**：所有客户端处理例程加上 SEH 结构化异常防护（驱动程序故障时服务器不再消失）、保留完整 DEVMODE 驱动缓冲区（修复 `CreateDCW` 访问冲突）、PDFium 渲染互斥锁、256 MiB / 30 秒资源上限。
 - **自愈式安装 BAT**：重复执行安装脚本会自动把既有队列与端口重新绑定到当前的地址与端口号。
+- **运维细节**：收到的打印任务归档到 `%TEMP%\PrtEasyServer_jobs`（上限 16 MiB）供离线诊断；渲染诊断转储超过 7 天自动清理；启动日志精简（每个 RAW 端口一行涵盖两个地址族）。
 - **内置简体中文界面**、UTF-8 日志文件轮转、XPS/OpenXPS 数据包通过 Windows XPS 打印 API 提交。
 
 ## 版本更新记录
+
+### v2.3.0.0（本分支）
+
+- Canon CAPT 类打印机端到端支持：自动识别并跳过驱动封装、客户端安装脚本自动改用 Windows 内置类驱动、原生 PCL/PS 载荷改经 CAPT 驱动的 GDI 路径由服务器端渲染，不再原样转发。真实机型元数据不含 "CAPT" 字样时，以 `.XPD`/`.UPD` 数据文件与 `CN*` 语言监视器特征识别。
+- PJL 包裹的 PostScript 载荷改送 Ghostscript 引擎而非 PCL 引擎（Microsoft PS Class Driver 输出即为 PJL 包裹的 PostScript，过去会被 PCL 引擎当成源码文本栅格化）。
+- 版本号调升至 2.3.0。
+
+### v2.2.0.0（本分支）
+
+- GhostPDL 引擎：主机渲染型队列的 PCL/PostScript 服务器端栅格化，含空白页过滤与引擎诊断。
+- RAW 端口与网页 / HTTP API 的 IPv6 双栈监听。
+- 命名互斥量单实例守护（重复启动时弹出双语提示并退出）。
+- 渲染诊断转储超过 7 天自动清理；启动日志精简（每个 RAW 端口一行、网页信息合并、驱动封装汇总一行）。
+- 关于页的分支 URL 改为纯文本显示，不再做成超链接。
 
 ### v2.1.0.0（本分支）
 
@@ -560,15 +637,18 @@ PrtEasyServer 现已改为原生 C++ 版本，是一个 Windows RAW 9100 网络�
 ## 功能特色
 
 - 原生 C++ x64 主程序
-- RAW 9100 TCP/IP 打印机共享
+- RAW 9100 TCP/IP 打印机共享（IPv4 + IPv6）
 - 每台打印机独立打印模式：RAW / XPS / RENDER / AUTO
+- GhostPDL 栅格化：主机渲染型与 Canon CAPT 队列的 PCL/PostScript 服务器端渲染
+- CAPT 感知客户端安装脚本（自动改用 Windows 内置类驱动）
 - PDF、图片与文字经队列自身驱动程序渲染（PDFium + GDI+）
-- HTTP 打印 API（`POST /api/print`），客户端免驱动程序
+- HTTP 打印 API（`POST /api/print`），客户端免驱动程序，支持 IPv6
 - mDNS (Bonjour) 自动发现，含 `_pdl-datastream._tcp` 与 `_printer._tcp`
 - 可选 LPD 监听器（RFC 1179）
 - 内置安装设置网页
 - 自动生成安装 BAT（重复执行自动重绑）
 - 驱动程序下载与安装流程
+- 单实例守护
 - 支持 Windows 7 / 10 / 11
 - 主程序不再依赖 Python Runtime
 - 支持外部 `.txt` 自定义语言文件
@@ -634,7 +714,7 @@ PrtEasyServer\
 
 ## 搜索关键词
 
-Windows RAW 9100 打印机服务器、C++ 打印机服务器、TCP/IP 打印机服务器、Windows 网络打印机服务器、USB 打印机共享、IP 打印机安装、AUTO 自动打印模式、PDF 打印 PDFium、Bonjour mDNS 打印机发现、LPD RFC 1179、HTTP 打印 API、自定义语言 txt、无 SMB 共享、Win32 打印机共享
+Windows RAW 9100 打印机服务器、C++ 打印机服务器、TCP/IP 打印机服务器、Windows 网络打印机服务器、USB 打印机共享、IP 打印机安装、AUTO 自动打印模式、佳能 CAPT 打印机共享、IPv6 双栈打印服务器、PDF 打印 PDFium、GhostPDL PCL PostScript 栅格化、Bonjour mDNS 打印机发现、LPD RFC 1179、HTTP 打印 API、自定义语言 txt、无 SMB 共享、Win32 打印机共享
 
 ## 原作与致谢
 
