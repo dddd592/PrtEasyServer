@@ -920,7 +920,7 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(aboutTitleStatic_, chineseUi
         ? (traditionalChinese ? L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668" : L"PrtEasyServer - Windows 网络打印服务器")
         : L"PrtEasyServer - Windows Network Print Server");
-    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.2" : L"版本 2.2") : L"Version 2.2");
+    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.3" : L"版本 2.3") : L"Version 2.3");
     ::SetWindowTextW(aboutGithubLabelStatic_, L"GitHub:");
     ::SetWindowTextW(aboutGithubLink_, L"https://github.com/dddd592/PrtEasyServer");
     ::SetWindowTextW(aboutLegacyHeaderStatic_, chineseUi ? (traditionalChinese ? L"\u57fa\u65bc PrinterOne \u548c Windows-PrtEasyServer \u4fee\u6539\uff1a" : L"基于 PrinterOne 和 Windows-PrtEasyServer 修改：") : L"Based on PrinterOne and Windows-PrtEasyServer:");
