@@ -335,7 +335,7 @@ The screenshots below show a Japanese UI created by manually adding a custom `jp
 
 ## Download
 
-- This fork: build from source with `build-windows10.cmd` (see [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)).
+- **This fork (v2.3.0.0, ready-to-run x64 package with PDFium + GhostPDL):** [Releases](https://github.com/dddd592/PrtEasyServer/releases) — or build from source with `build-windows10.cmd` (see [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)).
 - Upstream releases: [Terence0816/Windows-PrtEasyServer Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
 
 ### Deploying to another PC
@@ -515,7 +515,7 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 
 ## 下載
 
-- 本分支：以 `build-windows10.cmd` 自原始碼編譯（見 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
+- **本分支（v2.3.0.0，免編譯 x64 完整包，內含 PDFium + GhostPDL）：** [Releases 頁面](https://github.com/dddd592/PrtEasyServer/releases) — 或以 `build-windows10.cmd` 自原始碼編譯（見 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
 - 上游發行版：[Terence0816/Windows-PrtEasyServer Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
 
 ### 部署到其他電腦
@@ -694,7 +694,7 @@ PrtEasyServer 现已改为原生 C++ 版本，是一个 Windows RAW 9100 网络�
 
 ## 下载
 
-- 本分支：以 `build-windows10.cmd` 从源代码编译（见 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
+- **本分支（v2.3.0.0，免编译 x64 完整包，内含 PDFium + GhostPDL）：** [Releases 页面](https://github.com/dddd592/PrtEasyServer/releases) — 或以 `build-windows10.cmd` 从源代码编译（见 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
 - 上游发行版：[Terence0816/Windows-PrtEasyServer Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
 
 ### 部署到其他电脑
