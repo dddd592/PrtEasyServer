@@ -6,6 +6,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <cwchar>
 
 namespace {
 
@@ -14,6 +15,49 @@ bool ContainsCaseInsensitive(const std::wstring& haystack, const wchar_t* needle
     const std::wstring h = ToLowerCopy(haystack);
     const std::wstring n = ToLowerCopy(needle);
     return h.find(n) != std::wstring::npos;
+}
+
+// Collects every string of a double-NUL-terminated MULTI_SZ block.
+std::vector<std::wstring> WalkMultiSz(const wchar_t* multiString) {
+    std::vector<std::wstring> values;
+    if (multiString == nullptr) return values;
+    const wchar_t* cursor = multiString;
+    while (*cursor != L'\0') {
+        values.push_back(cursor);
+        cursor += std::wcslen(cursor) + 1;
+    }
+    return values;
+}
+
+// Canon CAPT-class printers (LBP2900/LBP3000/...) ship a language monitor
+// whose name and driver DLLs (CNAS*/CNLB*, "Canon CAPT ...") all carry the
+// "CAPT" mark. Those drivers reject standard TCP/IP RAW ports on client
+// machines ("The port this printer is connected to is not supported"), so
+// packaging them for clients is useless — clients must use an inbox
+// PostScript/PCL class driver instead while the server rasterises.
+bool LooksLikeCaptDriver(DRIVER_INFO_6W* driver) {
+    if (driver == nullptr) return false;
+    const wchar_t* fields[] = {
+        driver->pName, driver->pMonitorName, driver->pConfigFile,
+        driver->pDataFile, driver->pDriverPath, driver->pHelpFile,
+        driver->pszProvider, driver->pszMfgName, driver->pszHardwareID,
+    };
+    for (std::size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        if (fields[i] != nullptr && ContainsCaseInsensitive(fields[i], L"capt")) {
+            return true;
+        }
+    }
+    for (const std::wstring& dependent : WalkMultiSz(driver->pDependentFiles)) {
+        if (ContainsCaseInsensitive(dependent, L"capt")) {
+            return true;
+        }
+    }
+    for (const std::wstring& previous : WalkMultiSz(driver->pszzPreviousNames)) {
+        if (ContainsCaseInsensitive(previous, L"capt")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -43,6 +87,7 @@ bool ProbeDriverProfile(const std::wstring& printerName, DriverProfile* out, std
                 profile.driverName = driver->pName;
                 profile.driverInstalled = true;
             }
+            profile.isCaptClass = LooksLikeCaptDriver(driver);
         }
     }
 
@@ -95,7 +140,8 @@ std::wstring DescribeProfile(const DriverProfile& p) {
     if (p.driverName.empty() && p.emfCompliant == -1) return L"Unknown (probe failed)";
 
     std::wstring summary;
-    if (p.isPostScript) summary += L"PostScript";
+    if (p.isCaptClass) summary += L"CAPT-class";
+    else if (p.isPostScript) summary += L"PostScript";
     else if (p.isPcl) summary += L"PCL";
     else if (p.isXpsCapable) summary += L"XPS";
     else if (p.isHostBased) summary += L"Host-based (GDI)";

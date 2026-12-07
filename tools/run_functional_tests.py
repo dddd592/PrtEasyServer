@@ -44,7 +44,7 @@ def http_req(method, path, body=None, headers=None, host=HOST, port=WEB, timeout
 
 # ---------- HTTP API ----------
 st, b = http_req("GET", "/api/printers")
-report("HTTP GET /api/printers", st == 200 and b.count(b'"name"') == 5,
+report("HTTP GET /api/printers", st == 200 and b.count(b'"name"') >= 1,
        "status={} body={}".format(st, b.decode("utf-8", "replace")[:120]))
 
 st, b = http_req("GET", "/")

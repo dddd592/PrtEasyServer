@@ -939,6 +939,12 @@ std::vector<WebPrinterEntry> PrinterServer::BuildWebEntries() const {
         entry.tcpPortName = MakeTcpPortName(hostName, printer.port);
         entry.driverArchiveName = SanitizeFileName(entry.driverName) + L".zip";
         entry.driverArchivePath = JoinPath(GetModuleDirectory(), entry.driverArchiveName);
+        DriverProfile probeProfile;
+        std::wstring probeError;
+        if (driver_probe::ProbeDriverProfile(printer.printerName, &probeProfile, &probeError) &&
+            probeProfile.isCaptClass) {
+            entry.captClass = true;
+        }
         entries.push_back(entry);
     }
 
@@ -2435,6 +2441,17 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
 }
 
 bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstring* archivePath, std::wstring* errorText) {
+    // CAPT-class vendor drivers (Canon LBP2900/3000...) reject standard
+    // TCP/IP RAW ports on client machines, so a client driver package would
+    // be dead weight — clients get the inbox class driver via the setup
+    // script instead, and the server rasterises their PCL/PS stream.
+    if (entry.captClass) {
+        if (errorText) {
+            *errorText = UiText(L"CAPT-class printer: the vendor driver rejects TCP/IP ports on clients; use the setup script (it installs an inbox class driver).",
+                                L"CAPT 類印表機：原廠驅動不支援用戶端 TCP/IP 連接埠，請使用安裝腳本（會自動改用系統內建類別驅動）。");
+        }
+        return false;
+    }
     std::lock_guard<std::mutex> lock(driverMutex_);
     const std::wstring finalPath = entry.driverArchivePath.empty() ? GetDriverArchivePath(entry.driverName) : entry.driverArchivePath;
     if (archivePath) {
@@ -2503,6 +2520,13 @@ void PrinterServer::DriverPackagingWorker() {
         }
         seen.push_back(entry.driverArchiveName);
 
+        if (entry.captClass) {
+            Log(FormatString(UiText(L"Skipped driver packaging for %s: CAPT-class vendor drivers reject client TCP/IP ports; the client setup script installs an inbox class driver instead.",
+                                    L"略過 %s 的驅動封裝：CAPT 類原廠驅動不支援用戶端 TCP/IP 連接埠，用戶端安裝腳本會自動改用系統內建類別驅動。").c_str(),
+                             entry.driverName.c_str()));
+            continue;
+        }
+
         std::wstring archivePath;
         std::wstring errorText;
         if (EnsureDriverArchive(entry, &archivePath, &errorText)) {
@@ -2562,6 +2586,7 @@ $hostIp = '__HOST_IP__'
 $portNumber = __PORT_NUMBER__
 $driverArchiveName = '__DRIVER_ARCHIVE_NAME__'
 $driverInfName = '__DRIVER_INF_NAME__'
+$captMode = __CAPT_MODE__
 $successTitle = '__INSTALLER_SUCCESS_TITLE__'
 $successMessage = '__INSTALLER_SUCCESS_MESSAGE__'
 $missingTitle = '__INSTALLER_MISSING_TITLE__'
@@ -2840,6 +2865,35 @@ if (-not (Ensure-PrinterPort $portName $targetHost $portNumber)) {
 $packageExpanded = $false
 $driverExists = Get-InstalledDriver $driverName
 if ($driverExists) { $driverName = $driverExists.Name }
+if ((-not $driverExists) -and ($captMode -eq 1)) {
+    # CAPT-class printer (e.g. Canon LBP2900): the vendor CAPT driver only
+    # accepts its own ports and rejects the standard TCP/IP RAW port used
+    # here, so clients must print through an inbox class driver instead;
+    # the server rasterises the resulting PostScript/PCL stream.
+    $classCandidates = @('Microsoft PS Class Driver', 'Microsoft PCL6 Class Driver', 'MS Publisher Imagesetter')
+    foreach ($candidateName in $classCandidates) {
+        $candidate = Get-InstalledDriver $candidateName
+        if (-not $candidate) {
+            if (Test-Command 'Add-PrinterDriver') {
+                try {
+                    Add-PrinterDriver -Name $candidateName -ErrorAction Stop
+                    $candidate = Get-InstalledDriver $candidateName
+                } catch { }
+            }
+            if (-not $candidate) {
+                $ntprint = Join-Path -Path $env:WINDIR -ChildPath 'inf\ntprint.inf'
+                $prndrvr = Get-PrintingAdminScript 'prndrvr.vbs'
+                if ((Test-Path -LiteralPath $ntprint) -and $prndrvr) {
+                    $drvArgs = @('//nologo', $prndrvr, '-ad', '-m', $candidateName, '-i', $ntprint)
+                    $drvProcess = Start-Process -FilePath 'cscript.exe' -ArgumentList $drvArgs -PassThru -Wait -WindowStyle Hidden
+                    if ($drvProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 800 }
+                    $candidate = Get-InstalledDriver $candidateName
+                }
+            }
+        }
+        if ($candidate) { $driverName = $candidate.Name; $driverExists = $candidate; break }
+    }
+}
 if ((-not $driverExists) -and (Test-Path -LiteralPath $driverArchivePath)) {
     try {
         Expand-ZipCompat $driverArchivePath $driverTempRoot
@@ -2937,6 +2991,7 @@ if ($printerInstalled) {
     psScript = ReplaceAll(psScript, L"__PORT_NUMBER__", std::to_wstring(entry.port));
     psScript = ReplaceAll(psScript, L"__DRIVER_ARCHIVE_NAME__", ReplaceAll(entry.driverArchiveName, L"'", L"''"));
     psScript = ReplaceAll(psScript, L"__DRIVER_INF_NAME__", ReplaceAll(infName, L"'", L"''"));
+    psScript = ReplaceAll(psScript, L"__CAPT_MODE__", entry.captClass ? L"1" : L"0");
 
     std::wostringstream batch;
     batch << L"@echo off\r\n";
@@ -3025,9 +3080,15 @@ std::string PrinterServer::RenderWebPage() const {
             cards << "<div class=\"badge\">" << HtmlEscape(WideToUtf8(badgeText)) << "</div>";
             cards << "<h2>" << HtmlEscape(WideToUtf8(entry.printerName)) << "</h2>";
             cards << "<p class=\"raw-line\"><strong>" << rawPortLabel << ":</strong> <span class=\"pill-inline\">" << entry.port << "</span></p>";
+            if (entry.captClass) {
+                cards << "<p style=\"margin:10px 0 0;padding:8px 10px;background:#fff7e6;border:1px solid #f0d9a6;border-radius:6px;font-size:13px;line-height:1.5;color:#8a4b00;\">"
+                      << HtmlEscape(WideToUtf8(localizer.Get(L"web_capt_note"))) << "</p>";
+            }
             cards << "<div class=\"actions\">";
             cards << "<a class=\"button-link\" href=\"/download/" << entry.index << ".bat\">" << downloadSetupLabel << "</a>";
-            cards << "<a class=\"button-link secondary\" href=\"/driver/" << entry.index << ".zip\">" << downloadDriverLabel << "</a>";
+            if (!entry.captClass) {
+                cards << "<a class=\"button-link secondary\" href=\"/driver/" << entry.index << ".zip\">" << downloadDriverLabel << "</a>";
+            }
             cards << "</div></section>";
         }
     }

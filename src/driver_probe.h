@@ -12,6 +12,7 @@ struct DriverProfile {
     bool isPcl = false;
     bool isXpsCapable = false;
     bool isHostBased = false;     // present but no PDL and not XPS-capable
+    bool isCaptClass = false;     // Canon CAPT-class: rejects TCP/IP RAW ports on clients
     std::wstring driverName;
 };
 

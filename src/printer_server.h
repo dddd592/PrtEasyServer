@@ -26,6 +26,7 @@ struct WebPrinterEntry {
     int port = 9100;
     std::wstring driverArchiveName;
     std::wstring driverArchivePath;
+    bool captClass = false;       // CAPT-class vendor driver: clients must use an inbox class driver
 };
 
 // One accepted RAW connection, heap allocated so the SEH-guarded handler
