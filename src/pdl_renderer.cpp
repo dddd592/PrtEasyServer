@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <string>
 
@@ -125,16 +126,58 @@ void CollectCandidates(std::vector<EngineCandidate>* found) {
                  found->end());
 }
 
+// Microsoft PS class drivers wrap PostScript in a PJL universal header
+// (ESC%-12345X@PJL ...). Sniffing only the leading ESC byte would send such
+// jobs to the PCL engine, which rasterises the PostScript source as literal
+// text instead of the document. Look inside the wrapper: the wrapped language
+// is announced either by "@PJL ENTER LANGUAGE = xxx" or by a "%!PS" marker
+// that follows the PJL prologue.
+bool PjlWrapperHoldsPostScript(const std::vector<unsigned char>& data) {
+    static constexpr size_t kProbeBytes = 4096;
+    const size_t limit = std::min(data.size(), kProbeBytes);
+    std::string head(reinterpret_cast<const char*>(data.data()), limit);
+    std::transform(head.begin(), head.end(), head.begin(),
+                   [](unsigned char c) { return static_cast<char>(::toupper(c)); });
+
+    if (head.find("@PJL") == std::string::npos) {
+        return false;  // not PJL-wrapped
+    }
+    const size_t enter = head.find("ENTER LANGUAGE");
+    if (enter != std::string::npos) {
+        const size_t value = head.find('=', enter);
+        if (value != std::string::npos) {
+            const std::string lang = head.substr(value + 1, 12);
+            if (lang.find("POSTSCRIPT") != std::string::npos ||
+                lang.find("PDF") != std::string::npos) {
+                return true;
+            }
+            if (lang.find("PCL") != std::string::npos ||
+                lang.find("RESOLUTION") != std::string::npos ||
+                lang.find("RPC") != std::string::npos) {
+                return false;
+            }
+        }
+    }
+    // No explicit ENTER LANGUAGE announcement: fall back to a PostScript
+    // header token anywhere in the PJL prologue.
+    return head.find("%!PS") != std::string::npos ||
+           head.find("%!ADOBE") != std::string::npos;
+}
+
 bool PayloadNeedsPcl(const std::vector<unsigned char>& data) {
     // Mirrors the PCL branch of LooksLikeNativePrintLanguage: the first byte
-    // is ESC followed by a PCL/PJL command introducer.
-    return data.size() >= 2 && data[0] == 0x1B;
+    // is ESC followed by a PCL/PJL command introducer. PostScript wrapped in
+    // a PJL header must be excluded — see PjlWrapperHoldsPostScript.
+    return data.size() >= 2 && data[0] == 0x1B && !PjlWrapperHoldsPostScript(data);
 }
 
 bool PayloadNeedsPostScript(const std::vector<unsigned char>& data) {
-    // "%!PS" / "%!Adobe" PostScript header.
-    return data.size() >= 3 && data[0] == '%' && data[1] == '!' &&
-           (data[2] == 'P' || data[2] == 'A');
+    // "%!PS" / "%!Adobe" PostScript header, possibly inside a PJL wrapper.
+    if (data.size() >= 3 && data[0] == '%' && data[1] == '!' &&
+        (data[2] == 'P' || data[2] == 'A')) {
+        return true;
+    }
+    return data.size() >= 2 && data[0] == 0x1B && PjlWrapperHoldsPostScript(data);
 }
 
 bool PickEngine(const std::vector<unsigned char>& data, EngineCandidate* chosen,
