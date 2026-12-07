@@ -29,12 +29,30 @@ std::vector<std::wstring> WalkMultiSz(const wchar_t* multiString) {
     return values;
 }
 
-// Canon CAPT-class printers (LBP2900/LBP3000/...) ship a language monitor
-// whose name and driver DLLs (CNAS*/CNLB*, "Canon CAPT ...") all carry the
-// "CAPT" mark. Those drivers reject standard TCP/IP RAW ports on client
-// machines ("The port this printer is connected to is not supported"), so
-// packaging them for clients is useless — clients must use an inbox
-// PostScript/PCL class driver instead while the server rasterises.
+// Canon CAPT-class printers (LBP2900/LBP3000/...) reject standard TCP/IP RAW
+// ports on client machines ("The port this printer is connected to is not
+// supported"), so packaging them for clients is useless — clients must use an
+// inbox PostScript/PCL class driver instead while the server rasterises.
+//
+// Real-world CAPT drivers hide behind innocuous names ("Canon LBP2900") and
+// expose no literal "CAPT" in their spooler metadata. The stable tells are:
+//   * .XPD / .UPD data files — file formats used exclusively by Canon CAPT
+//     drivers (the CAPT printer description and its profile companion);
+//   * a language monitor named "CN??* Monitor" (Canon ships CNAB4/CNCA*/CNL*
+//     monitors with every CAPT generation).
+bool EndsWithCaptDataExtension(const std::wstring& path) {
+    const std::wstring lower = ToLowerCopy(path);
+    return lower.size() >= 4 &&
+           (lower.compare(lower.size() - 4, 4, L".xpd") == 0 ||
+            lower.compare(lower.size() - 4, 4, L".upd") == 0);
+}
+
+bool IsCanonCaptMonitorName(const std::wstring& name) {
+    const std::wstring lower = ToLowerCopy(name);
+    return lower.size() >= 9 && lower.rfind(L"cn", 0) == 0 &&
+           lower.rfind(L"monitor") == lower.size() - 7;
+}
+
 bool LooksLikeCaptDriver(DRIVER_INFO_6W* driver) {
     if (driver == nullptr) return false;
     const wchar_t* fields[] = {
@@ -47,8 +65,15 @@ bool LooksLikeCaptDriver(DRIVER_INFO_6W* driver) {
             return true;
         }
     }
+    if (driver->pDataFile != nullptr && EndsWithCaptDataExtension(driver->pDataFile)) {
+        return true;
+    }
+    if (driver->pMonitorName != nullptr && IsCanonCaptMonitorName(driver->pMonitorName)) {
+        return true;
+    }
     for (const std::wstring& dependent : WalkMultiSz(driver->pDependentFiles)) {
-        if (ContainsCaseInsensitive(dependent, L"capt")) {
+        if (ContainsCaseInsensitive(dependent, L"capt") ||
+            EndsWithCaptDataExtension(dependent)) {
             return true;
         }
     }
