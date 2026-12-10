@@ -153,9 +153,11 @@ private:
     bool QueryDriverManifest(const WebPrinterEntry& entry, DriverManifestInfo* info, std::wstring* errorText) const;
     bool EnsureDriverArchive(const WebPrinterEntry& entry, std::wstring* archivePath, std::wstring* errorText);
     bool CreateDriverArchiveFromManifest(const DriverManifestInfo& info, const std::wstring& archivePath,
-                                         const std::vector<unsigned char>& devmodeBlob, std::wstring* errorText) const;
+                                         const std::vector<unsigned char>& devmodeBlob,
+                                         const std::vector<unsigned char>& formsBlob, std::wstring* errorText) const;
     bool CreateDriverArchiveFromFolder(const std::wstring& sourceFolder, const std::wstring& archivePath,
-                                       const std::vector<unsigned char>& devmodeBlob, std::wstring* errorText) const;
+                                       const std::vector<unsigned char>& devmodeBlob,
+                                       const std::vector<unsigned char>& formsBlob, std::wstring* errorText) const;
     std::wstring GetDriverArchivePath(const std::wstring& driverName) const;
     void StartDriverPackagingThread();
     void DriverPackagingWorker();

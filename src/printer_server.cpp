@@ -2337,8 +2337,62 @@ std::vector<unsigned char> ExportQueueDevmode(const std::wstring& printerName) {
     return blob;
 }
 
+// Serialize the server's user-defined paper forms (created for example via
+// the Epson ESC/P2 driver's custom-paper tab, which stores them in the
+// machine-global printing-forms database rather than inside the queue
+// DEVMODE). Wire format: uint32 count; per form: uint32 name char count,
+// UTF-16 name bytes, then Size.cx, Size.cy, ImageableArea left/top/right/
+// bottom as int32 values in 0.001mm units (FORM_INFO_1 layout verbatim).
+std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
+    std::vector<unsigned char> blob;
+    if (printerName.empty()) {
+        return blob;
+    }
+    PRINTER_DEFAULTSW defaults = {};
+    defaults.DesiredAccess = PRINTER_ACCESS_USE;
+    HANDLE printerHandle = nullptr;
+    if (!::OpenPrinterW(const_cast<LPWSTR>(printerName.c_str()), &printerHandle, &defaults)) {
+        return blob;
+    }
+    DWORD needed = 0;
+    DWORD returned = 0;
+    ::EnumFormsW(printerHandle, 1, nullptr, 0, &needed, &returned);
+    if (needed > 0) {
+        std::vector<unsigned char> buffer(needed, 0);
+        if (::EnumFormsW(printerHandle, 1, buffer.data(), needed, &needed, &returned) && returned > 0) {
+            const FORM_INFO_1W* forms = reinterpret_cast<const FORM_INFO_1W*>(buffer.data());
+            std::vector<const FORM_INFO_1W*> userForms;
+            for (DWORD i = 0; i < returned; ++i) {
+                if ((forms[i].Flags & FORM_BUILTIN) == 0 && forms[i].pName && forms[i].pName[0] != L'\0') {
+                    userForms.push_back(&forms[i]);
+                }
+            }
+            auto append = [&blob](const void* data, std::size_t size) {
+                const unsigned char* p = reinterpret_cast<const unsigned char*>(data);
+                blob.insert(blob.end(), p, p + size);
+            };
+            const DWORD count = static_cast<DWORD>(userForms.size());
+            append(&count, sizeof(count));
+            for (const FORM_INFO_1W* form : userForms) {
+                const DWORD nameChars = static_cast<DWORD>(wcslen(form->pName));
+                append(&nameChars, sizeof(nameChars));
+                append(form->pName, nameChars * sizeof(wchar_t));
+                append(&form->Size.cx, sizeof(form->Size.cx));
+                append(&form->Size.cy, sizeof(form->Size.cy));
+                append(&form->ImageableArea.left, sizeof(form->ImageableArea.left));
+                append(&form->ImageableArea.top, sizeof(form->ImageableArea.top));
+                append(&form->ImageableArea.right, sizeof(form->ImageableArea.right));
+                append(&form->ImageableArea.bottom, sizeof(form->ImageableArea.bottom));
+            }
+        }
+    }
+    ::ClosePrinter(printerHandle);
+    return blob;
+}
+
 bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& info, const std::wstring& archivePath,
-                                                    const std::vector<unsigned char>& devmodeBlob, std::wstring* errorText) const {
+                                                    const std::vector<unsigned char>& devmodeBlob,
+                                                    const std::vector<unsigned char>& formsBlob, std::wstring* errorText) const {
     const std::wstring tempRoot = JoinPath(GetEnvVar(L"TEMP").empty() ? L"C:\\Windows\\Temp" : GetEnvVar(L"TEMP"),
                                            L"PrtEasyServer_" + SanitizeToken(info.driverName) + L"_" + std::to_wstring(::GetTickCount()));
     const std::wstring tempFiles = JoinPath(tempRoot, L"files");
@@ -2376,6 +2430,20 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
                       static_cast<std::streamsize>(devmodeBlob.size()));
             out.close();
         }
+    }
+    if (!formsBlob.empty()) {
+        // User-defined paper forms (e.g. Epson custom paper sizes live in the
+        // machine-global forms database, not in the DEVMODE): the helper
+        // recreates them with AddFormW before applying the preferences.
+        const std::wstring formsPath = JoinPath(tempFiles, L"printer_forms.bin");
+        std::ofstream out(formsPath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(formsBlob.data()),
+                      static_cast<std::streamsize>(formsBlob.size()));
+            out.close();
+        }
+    }
+    if ((!devmodeBlob.empty()) || (!formsBlob.empty())) {
         // Ship the native devmode applier next to the payload so the client
         // setup script can apply preferences without PowerShell marshaling
         // (which crashed with 0xC0000374/0xC0000005 on some systems).
@@ -2402,7 +2470,8 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
 }
 
 bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFolder, const std::wstring& archivePath,
-                                                  const std::vector<unsigned char>& devmodeBlob, std::wstring* errorText) const {
+                                                  const std::vector<unsigned char>& devmodeBlob,
+                                                  const std::vector<unsigned char>& formsBlob, std::wstring* errorText) const {
     if (!DirectoryExists(sourceFolder)) {
         if (errorText) {
             *errorText = L"Driver source folder does not exist.";
@@ -2452,6 +2521,20 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
                       static_cast<std::streamsize>(devmodeBlob.size()));
             out.close();
         }
+    }
+    if (!formsBlob.empty()) {
+        // User-defined paper forms (e.g. Epson custom paper sizes live in the
+        // machine-global forms database, not in the DEVMODE): the helper
+        // recreates them with AddFormW before applying the preferences.
+        const std::wstring formsPath = JoinPath(tempFiles, L"printer_forms.bin");
+        std::ofstream out(formsPath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(formsBlob.data()),
+                      static_cast<std::streamsize>(formsBlob.size()));
+            out.close();
+        }
+    }
+    if ((!devmodeBlob.empty()) || (!formsBlob.empty())) {
         // Ship the native devmode applier next to the payload so the client
         // setup script can apply preferences without PowerShell marshaling
         // (which crashed with 0xC0000374/0xC0000005 on some systems).
@@ -2498,7 +2581,9 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
     // Export the server queue's current preferences so clients can apply them.
     // Failure is non-fatal: the archive simply ships without a devmode payload.
     const std::vector<unsigned char> devmodeBlob = ExportQueueDevmode(entry.printerName);
+    const std::vector<unsigned char> formsBlob = ExportQueueForms(entry.printerName);
     const std::wstring devmodeCachePath = finalPath + L".devmode";
+    const std::wstring formsCachePath = finalPath + L".forms";
 
     if (FileExists(finalPath)) {
         bool upToDate = true;
@@ -2509,6 +2594,14 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
                 cached.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             }
             upToDate = (cached == devmodeBlob);
+        }
+        if (upToDate && !formsBlob.empty()) {
+            std::ifstream in(formsCachePath, std::ios::binary);
+            std::vector<unsigned char> cached;
+            if (in) {
+                cached.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            upToDate = (cached == formsBlob);
         }
         if (upToDate) {
             return true;
@@ -2533,18 +2626,18 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
 
     bool ok = false;
     if (preferFullFolder) {
-        ok = CreateDriverArchiveFromFolder(info.sourceFolder, finalPath, devmodeBlob, &createError);
+        ok = CreateDriverArchiveFromFolder(info.sourceFolder, finalPath, devmodeBlob, formsBlob, &createError);
         if (!ok && IsDriverStoreDirectory(info.sourceFolder)) {
             // DriverStore folder should have been enough; fall back only as last resort.
             std::wstring manifestError;
-            if (CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, &manifestError)) {
+            if (CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, formsBlob, &manifestError)) {
                 ok = true;
             } else if (createError.empty()) {
                 createError = manifestError;
             }
         }
     } else {
-        ok = CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, &createError);
+        ok = CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, formsBlob, &createError);
     }
 
     if (!ok) {
@@ -2559,6 +2652,13 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
         if (out) {
             out.write(reinterpret_cast<const char*>(devmodeBlob.data()),
                       static_cast<std::streamsize>(devmodeBlob.size()));
+        }
+    }
+    if (!formsBlob.empty()) {
+        std::ofstream out(formsCachePath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(formsBlob.data()),
+                      static_cast<std::streamsize>(formsBlob.size()));
         }
     }
     return true;
@@ -2913,14 +3013,17 @@ function Install-PrinterPackage($rootPath, $expectedInfName, $modelNames, $targe
     }
     return $null
 }
-function Apply-PrinterDevmode($printerName, $devmodePath) {
+function Apply-PrinterDevmode($printerName, $devmodePath, $formsPath) {
     # Preferred: native helper shipped next to the payload (correct struct
     # layouts + zeroed slack; avoids PowerShell marshaler crashes such as
-    # 0xC0000374 heap corruption and 0xC0000005 access violation).
+    # 0xC0000374 heap corruption and 0xC0000005 access violation). It also
+    # recreates the server's user-defined paper forms before applying.
     $helper = Join-Path -Path (Split-Path -Parent $devmodePath) -ChildPath 'PrtEasyServer-DevmodeApply.exe'
     if (Test-Path -LiteralPath $helper) {
         try {
-            $lines = @(& $helper $printerName $devmodePath 2>&1 | ForEach-Object { [string]$_ })
+            $helperArgs = @($printerName, $devmodePath)
+            if (($null -ne $formsPath) -and (Test-Path -LiteralPath $formsPath)) { $helperArgs += $formsPath }
+            $lines = @(& $helper @helperArgs 2>&1 | ForEach-Object { [string]$_ })
             Write-SetupLog ('devmode helper: ' + ($lines -join ' | '))
         } catch {
             Write-SetupLog ('devmode helper failed: ' + $_.Exception.Message)
@@ -3125,9 +3228,10 @@ if ((-not $queueCreated) -and $packageExpanded) {
 if ($packageExpanded) {
     try {
         $devmodePath = Join-Path -Path $driverTempRoot -ChildPath 'printer_devmode.bin'
+        $formsPath = Join-Path -Path $driverTempRoot -ChildPath 'printer_forms.bin'
         if (Test-Path -LiteralPath $devmodePath) {
             if (Get-InstalledPrinter $printerName) {
-                Apply-PrinterDevmode $printerName $devmodePath
+                Apply-PrinterDevmode $printerName $devmodePath $formsPath
             } else {
                 Write-SetupLog 'devmode skipped: queue not present'
             }
