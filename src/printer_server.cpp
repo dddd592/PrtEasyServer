@@ -2564,7 +2564,6 @@ if (($null -eq $scriptDir) -or ([string]$scriptDir).Trim() -eq '') {
 }
 $driverArchivePath = Join-Path -Path $scriptDir -ChildPath $driverArchiveName
 $driverTempRoot = Join-Path -Path $env:TEMP -ChildPath ('PrtEasyServer_' + [System.IO.Path]::GetFileNameWithoutExtension($driverArchiveName))
-Write-SetupLog ('installer start; scriptDir=' + $scriptDir + ' zip=' + $driverArchivePath + ' exists=' + (Test-Path -LiteralPath $driverArchivePath) + ' capt=' + $captMode)
 function Write-SetupLog($message) {
     try {
         $logPath = Join-Path -Path $env:TEMP -ChildPath 'PrtEasyServer_setup.log'
@@ -2572,6 +2571,7 @@ function Write-SetupLog($message) {
     } catch {
     }
 }
+Write-SetupLog ('installer start; scriptDir=' + $scriptDir + ' zip=' + $driverArchivePath + ' exists=' + (Test-Path -LiteralPath $driverArchivePath) + ' capt=' + $captMode)
 function Test-Command($name) {
     return [bool](Get-Command -Name $name -ErrorAction SilentlyContinue)
 }
