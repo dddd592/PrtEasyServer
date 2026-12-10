@@ -2945,9 +2945,15 @@ public static class PrtDevmode {
             $dmBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
             try {
                 [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $dmBuffer, $bytes.Length)
-                $infoBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal([System.IntPtr]::Size)
+                $infoBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal([System.IntPtr]::Size * 2)
                 try {
-                    [System.Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, $dmBuffer)
+                    # PRINTER_INFO_8W = { DWORD Flags; DEVMODEW *pDevMode; }:
+                    # 8 bytes on x86, 16 bytes on x64 (the pointer sits behind
+                    # a padded DWORD). Allocating only IntPtr.Size made the
+                    # RPC marshaler read past the buffer, crashing
+                    # powershell.exe with 0xC0000374 heap corruption.
+                    [System.Runtime.InteropServices.Marshal]::WriteInt32($infoBuffer, 0, 0)
+                    [System.Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, [System.IntPtr]::Size, $dmBuffer)
                     $okGlobal = [PrtDevmode]::SetPrinter($hPrinter, 8, $infoBuffer, 0)
                     $okPerUser = [PrtDevmode]::SetPrinter($hPrinter, 9, $infoBuffer, 0)
                     Write-SetupLog ('devmode applied: global=' + $okGlobal + ' perUser=' + $okPerUser)
