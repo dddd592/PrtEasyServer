@@ -2305,7 +2305,40 @@ std::wstring PrinterServer::GetDriverArchivePath(const std::wstring& driverName)
     return JoinPath(GetModuleDirectory(), SanitizeFileName(driverName) + L".zip");
 }
 
-bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& info, const std::wstring& archivePath, std::wstring* errorText) const {
+// Exports the queue's current printing-preferences DEVMODE (including the
+// vendor's private dmDriverExtra area: label size, thermal transfer mode,
+// speed, darkness...). Clients apply it after queue creation so the driver
+// preferences dialog shows the server's configuration instead of factory
+// defaults. Returns an empty vector if the queue has no usable DEVMODE.
+std::vector<unsigned char> ExportQueueDevmode(const std::wstring& printerName) {
+    std::vector<unsigned char> blob;
+    if (printerName.empty()) {
+        return blob;
+    }
+    PRINTER_DEFAULTSW defaults = {};
+    defaults.DesiredAccess = PRINTER_ACCESS_USE;
+    HANDLE printerHandle = nullptr;
+    if (!::OpenPrinterW(const_cast<LPWSTR>(printerName.c_str()), &printerHandle, &defaults)) {
+        return blob;
+    }
+    const int needed = ::DocumentPropertiesW(nullptr, printerHandle,
+                                             const_cast<LPWSTR>(printerName.c_str()),
+                                             nullptr, nullptr, 0);
+    if (needed > 0) {
+        blob.resize(static_cast<std::size_t>(needed));
+        if (::DocumentPropertiesW(nullptr, printerHandle,
+                                  const_cast<LPWSTR>(printerName.c_str()),
+                                  reinterpret_cast<DEVMODEW*>(blob.data()), nullptr,
+                                  DM_OUT_BUFFER) != IDOK) {
+            blob.clear();
+        }
+    }
+    ::ClosePrinter(printerHandle);
+    return blob;
+}
+
+bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& info, const std::wstring& archivePath,
+                                                    const std::vector<unsigned char>& devmodeBlob, std::wstring* errorText) const {
     const std::wstring tempRoot = JoinPath(GetEnvVar(L"TEMP").empty() ? L"C:\\Windows\\Temp" : GetEnvVar(L"TEMP"),
                                            L"PrtEasyServer_" + SanitizeToken(info.driverName) + L"_" + std::to_wstring(::GetTickCount()));
     const std::wstring tempFiles = JoinPath(tempRoot, L"files");
@@ -2335,6 +2368,16 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
 
     DeleteFileW(archivePath.c_str());
 
+    if (!devmodeBlob.empty()) {
+        const std::wstring devmodePath = JoinPath(tempFiles, L"printer_devmode.bin");
+        std::ofstream out(devmodePath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(devmodeBlob.data()),
+                      static_cast<std::streamsize>(devmodeBlob.size()));
+            out.close();
+        }
+    }
+
     std::wstring zipError;
     if (!WriteZipArchiveForDirectory(tempFiles, archivePath, &zipError)) {
         DeleteDirectoryTree(tempRoot);
@@ -2348,7 +2391,8 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
     return true;
 }
 
-bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFolder, const std::wstring& archivePath, std::wstring* errorText) const {
+bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFolder, const std::wstring& archivePath,
+                                                  const std::vector<unsigned char>& devmodeBlob, std::wstring* errorText) const {
     if (!DirectoryExists(sourceFolder)) {
         if (errorText) {
             *errorText = L"Driver source folder does not exist.";
@@ -2390,6 +2434,16 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
 
     DeleteFileW(archivePath.c_str());
 
+    if (!devmodeBlob.empty()) {
+        const std::wstring devmodePath = JoinPath(tempFiles, L"printer_devmode.bin");
+        std::ofstream out(devmodePath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(devmodeBlob.data()),
+                      static_cast<std::streamsize>(devmodeBlob.size()));
+            out.close();
+        }
+    }
+
     std::wstring zipError;
     if (!WriteZipArchiveForDirectory(tempFiles, archivePath, &zipError)) {
         DeleteDirectoryTree(tempRoot);
@@ -2420,8 +2474,27 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
     if (archivePath) {
         *archivePath = finalPath;
     }
+
+    // Export the server queue's current preferences so clients can apply them.
+    // Failure is non-fatal: the archive simply ships without a devmode payload.
+    const std::vector<unsigned char> devmodeBlob = ExportQueueDevmode(entry.printerName);
+    const std::wstring devmodeCachePath = finalPath + L".devmode";
+
     if (FileExists(finalPath)) {
-        return true;
+        bool upToDate = true;
+        if (!devmodeBlob.empty()) {
+            std::ifstream in(devmodeCachePath, std::ios::binary);
+            std::vector<unsigned char> cached;
+            if (in) {
+                cached.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            upToDate = (cached == devmodeBlob);
+        }
+        if (upToDate) {
+            return true;
+        }
+        // Queue settings changed since the archive was built — rebuild it.
+        DeleteFileW(finalPath.c_str());
     }
 
     DriverManifestInfo info;
@@ -2440,18 +2513,18 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
 
     bool ok = false;
     if (preferFullFolder) {
-        ok = CreateDriverArchiveFromFolder(info.sourceFolder, finalPath, &createError);
+        ok = CreateDriverArchiveFromFolder(info.sourceFolder, finalPath, devmodeBlob, &createError);
         if (!ok && IsDriverStoreDirectory(info.sourceFolder)) {
             // DriverStore folder should have been enough; fall back only as last resort.
             std::wstring manifestError;
-            if (CreateDriverArchiveFromManifest(info, finalPath, &manifestError)) {
+            if (CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, &manifestError)) {
                 ok = true;
             } else if (createError.empty()) {
                 createError = manifestError;
             }
         }
     } else {
-        ok = CreateDriverArchiveFromManifest(info, finalPath, &createError);
+        ok = CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, &createError);
     }
 
     if (!ok) {
@@ -2459,6 +2532,14 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
             *errorText = createError;
         }
         return false;
+    }
+
+    if (!devmodeBlob.empty()) {
+        std::ofstream out(devmodeCachePath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(devmodeBlob.data()),
+                      static_cast<std::streamsize>(devmodeBlob.size()));
+        }
     }
     return true;
 }
@@ -2812,6 +2893,77 @@ function Install-PrinterPackage($rootPath, $expectedInfName, $modelNames, $targe
     }
     return $null
 }
+function Apply-PrinterDevmode($printerName, $devmodePath) {
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($devmodePath)
+        if (($null -eq $bytes) -or ($bytes.Length -lt 72)) {
+            Write-SetupLog 'devmode apply skipped: payload too small'
+            return
+        }
+        # DEVMODEW: dmDeviceName is 32 WCHARs, so dmSize is at offset 68 and
+        # dmDriverExtra at 70. The payload must be exactly dmSize+dmDriverExtra.
+        $dmSize = [BitConverter]::ToUInt16($bytes, 68)
+        $dmExtra = [BitConverter]::ToUInt16($bytes, 70)
+        if (($dmSize -lt 72) -or (($dmSize + $dmExtra) -ne $bytes.Length)) {
+            Write-SetupLog ('devmode apply skipped: size mismatch (dmSize=' + $dmSize + ' dmExtra=' + $dmExtra + ' file=' + $bytes.Length + ')')
+            return
+        }
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PrtDevmode {
+    public struct PRINTER_DEFAULTS {
+        public IntPtr pDatatype;
+        public IntPtr pDevMode;
+        public uint DesiredAccess;
+    }
+    [DllImport("winspool.drv", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool OpenPrinter(string pPrinterName, out IntPtr phPrinter, ref PRINTER_DEFAULTS pDefault);
+    [DllImport("winspool.drv", SetLastError=true)]
+    public static extern bool ClosePrinter(IntPtr hPrinter);
+    [DllImport("winspool.drv", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern int DocumentProperties(IntPtr hWnd, IntPtr hPrinter, string pDeviceName, IntPtr pDevModeOutput, IntPtr pDevModeInput, int fMode);
+    [DllImport("winspool.drv", SetLastError=true)]
+    public static extern bool SetPrinter(IntPtr hPrinter, int level, IntPtr buffer, int command);
+}
+"@
+        $hPrinter = [IntPtr]::Zero
+        $defaults = New-Object PrtDevmode+PRINTER_DEFAULTS
+        $defaults.DesiredAccess = 0xF000C  # PRINTER_ALL_ACCESS
+        if (-not [PrtDevmode]::OpenPrinter($printerName, [ref]$hPrinter, [ref]$defaults)) {
+            Write-SetupLog 'devmode apply failed: OpenPrinter denied'
+            return
+        }
+        try {
+            # Reject payloads built for a different driver version: the current
+            # driver reports the DEVMODE size it expects.
+            $required = [PrtDevmode]::DocumentProperties([IntPtr]::Zero, $hPrinter, $printerName, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+            if ($required -ne $bytes.Length) {
+                Write-SetupLog ('devmode apply skipped: driver expects ' + $required + ' bytes, payload is ' + $bytes.Length)
+                return
+            }
+            $dmBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
+            try {
+                [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $dmBuffer, $bytes.Length)
+                $infoBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal([System.IntPtr]::Size)
+                try {
+                    [System.Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, $dmBuffer)
+                    $okGlobal = [PrtDevmode]::SetPrinter($hPrinter, 8, $infoBuffer, 0)
+                    $okPerUser = [PrtDevmode]::SetPrinter($hPrinter, 9, $infoBuffer, 0)
+                    Write-SetupLog ('devmode applied: global=' + $okGlobal + ' perUser=' + $okPerUser)
+                } finally {
+                    [System.Runtime.InteropServices.Marshal]::FreeHGlobal($infoBuffer)
+                }
+            } finally {
+                [System.Runtime.InteropServices.Marshal]::FreeHGlobal($dmBuffer)
+            }
+        } finally {
+            [PrtDevmode]::ClosePrinter($hPrinter) | Out-Null
+        }
+    } catch {
+        Write-SetupLog ('devmode apply failed: ' + $_.Exception.Message)
+    }
+}
 function Ensure-PrinterQueue($targetPrinterName, $targetDriverName, $targetPortName) {
     $existing = Get-InstalledPrinter $targetPrinterName
     if ($existing) {
@@ -2929,6 +3081,23 @@ if ((-not $queueCreated) -and $packageExpanded) {
         $installedPrinter = Install-PrinterPackage $driverTempRoot $driverInfName $modelNames $printerName $portName
         if ($installedPrinter) { $queueCreated = $true }
     } catch {
+    }
+}
+# Apply the server's printing preferences (DEVMODE, including vendor-private
+# settings such as label size, thermal transfer mode, speed and darkness) to
+# the freshly created queue, before the extracted package is cleaned up.
+if ($packageExpanded) {
+    try {
+        $devmodePath = Join-Path -Path $driverTempRoot -ChildPath 'printer_devmode.bin'
+        if (Test-Path -LiteralPath $devmodePath) {
+            if (Get-InstalledPrinter $printerName) {
+                Apply-PrinterDevmode $printerName $devmodePath
+            } else {
+                Write-SetupLog 'devmode skipped: queue not present'
+            }
+        }
+    } catch {
+        Write-SetupLog ('devmode step failed: ' + $_.Exception.Message)
     }
 }
 if (Test-Path -LiteralPath $driverTempRoot) {
