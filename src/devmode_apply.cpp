@@ -74,6 +74,74 @@ int main() {
         return 6;
     }
 
+    // Optional third argument: printer_forms.bin with the server's
+    // user-defined paper forms (e.g. Epson custom paper sizes, which live in
+    // the machine-global forms database instead of the DEVMODE). Recreate
+    // them first so the DEVMODE's form reference resolves on this machine.
+    int added = 0;
+    int existed = 0;
+    int formsFailed = 0;
+    if (argcW >= 4) {
+        FILE* ff = _wfopen(argv[3], L"rb");
+        if (!ff) {
+            printf("forms-open-failed\n");
+        } else {
+            fseek(ff, 0, SEEK_END);
+            long flen = ftell(ff);
+            fseek(ff, 0, SEEK_SET);
+            std::vector<unsigned char> fbytes(static_cast<size_t>(flen));
+            if (flen >= 4 && fread(fbytes.data(), 1, fbytes.size(), ff) == fbytes.size()) {
+                fclose(ff);
+                size_t pos = 0;
+                DWORD count = 0;
+                memcpy(&count, &fbytes[pos], sizeof(count));
+                pos += sizeof(count);
+                for (DWORD i = 0; i < count && pos + 4 <= fbytes.size(); ++i) {
+                    DWORD nameChars = 0;
+                    memcpy(&nameChars, &fbytes[pos], sizeof(nameChars));
+                    pos += sizeof(nameChars);
+                    if (pos + nameChars * sizeof(wchar_t) + 6 * sizeof(long) > fbytes.size()) {
+                        break;
+                    }
+                    wchar_t nameBuf[256] = {0};
+                    if (nameChars >= 256) {
+                        formsFailed++;
+                        pos += nameChars * sizeof(wchar_t) + 6 * sizeof(long);
+                        continue;
+                    }
+                    memcpy(nameBuf, &fbytes[pos], nameChars * sizeof(wchar_t));
+                    pos += nameChars * sizeof(wchar_t);
+                    FORM_INFO_1W form;
+                    ZeroMemory(&form, sizeof(form));
+                    form.pName = nameBuf;
+                    memcpy(&form.Size.cx, &fbytes[pos], sizeof(long));      pos += sizeof(long);
+                    memcpy(&form.Size.cy, &fbytes[pos], sizeof(long));      pos += sizeof(long);
+                    memcpy(&form.ImageableArea.left, &fbytes[pos], sizeof(long));   pos += sizeof(long);
+                    memcpy(&form.ImageableArea.top, &fbytes[pos], sizeof(long));    pos += sizeof(long);
+                    memcpy(&form.ImageableArea.right, &fbytes[pos], sizeof(long));  pos += sizeof(long);
+                    memcpy(&form.ImageableArea.bottom, &fbytes[pos], sizeof(long)); pos += sizeof(long);
+                    if (AddFormW(hPrinter, 1, reinterpret_cast<LPBYTE>(&form))) {
+                        added++;
+                    } else {
+                        const DWORD err = GetLastError();
+                        // Existing forms may surface as ERROR_FILE_EXISTS (80)
+                        // or ERROR_ALREADY_EXISTS (183) depending on version.
+                        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+                            existed++;
+                        } else {
+                            formsFailed++;
+                            printf("forms-add-failed err=%lu\n", err);
+                        }
+                    }
+                }
+                printf("forms-added=%d forms-exist=%d forms-failed=%d\n", added, existed, formsFailed);
+            } else {
+                fclose(ff);
+                printf("forms-read-failed\n");
+            }
+        }
+    }
+
     // Reject payloads built for a different driver version: the installed
     // driver reports the DEVMODE size it expects.
     int required = DocumentPropertiesW(NULL, hPrinter,
