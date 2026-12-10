@@ -2601,6 +2601,14 @@ if (($null -eq $scriptDir) -or ([string]$scriptDir).Trim() -eq '') {
 }
 $driverArchivePath = Join-Path -Path $scriptDir -ChildPath $driverArchiveName
 $driverTempRoot = Join-Path -Path $env:TEMP -ChildPath ('PrtEasyServer_' + [System.IO.Path]::GetFileNameWithoutExtension($driverArchiveName))
+Write-SetupLog ('installer start; scriptDir=' + $scriptDir + ' zip=' + $driverArchivePath + ' exists=' + (Test-Path -LiteralPath $driverArchivePath) + ' capt=' + $captMode)
+function Write-SetupLog($message) {
+    try {
+        $logPath = Join-Path -Path $env:TEMP -ChildPath 'PrtEasyServer_setup.log'
+        ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $message) | Out-File -LiteralPath $logPath -Append -Encoding utf8
+    } catch {
+    }
+}
 function Test-Command($name) {
     return [bool](Get-Command -Name $name -ErrorAction SilentlyContinue)
 }
@@ -2755,6 +2763,22 @@ function Expand-ZipCompat($zipPath, $destinationPath) {
     throw $extractArchiveError
 }
 function Install-DriverFromInf($infPath, $modelName) {
+    # pnputil first: it stages the package through the PnP driver store with
+    # proper catalog validation (printui /ia fails silently on some Windows
+    # 11 builds even for perfectly signed packages) and its exit code and
+    # console output are diagnosable.
+    if (Test-Path -LiteralPath (Join-Path -Path $env:WINDIR -ChildPath 'System32\pnputil.exe')) {
+        Write-SetupLog ('pnputil /add-driver ' + $infPath)
+        $pnputilArgs = @('/add-driver', ('"{0}"' -f $infPath), '/install')
+        $pnputilProcess = Start-Process -FilePath 'pnputil.exe' -ArgumentList $pnputilArgs -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput ($env:TEMP + '\PrtEasyServer_pnputil_out.txt') -RedirectStandardError ($env:TEMP + '\PrtEasyServer_pnputil_err.txt')
+        Write-SetupLog ('pnputil exit=' + $pnputilProcess.ExitCode)
+        Start-Sleep -Milliseconds 500
+        $resolved = Get-InstalledDriver $modelName
+        if ($resolved) {
+            Write-SetupLog ('pnputil staged driver: ' + $resolved.Name)
+            return $resolved
+        }
+    }
     $printUiArgs = @(
         'printui.dll,PrintUIEntry',
         '/ia',
@@ -2763,6 +2787,7 @@ function Install-DriverFromInf($infPath, $modelName) {
         '/q'
     )
     $installProcess = Start-Process -FilePath 'rundll32.exe' -ArgumentList $printUiArgs -PassThru -Wait -WindowStyle Hidden
+    Write-SetupLog ('printui /ia exit=' + $installProcess.ExitCode + ' model=' + $modelName)
     if ($installProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 800 }
     return Get-InstalledDriver $modelName
 }
@@ -2860,8 +2885,10 @@ function Ensure-PrinterQueue($targetPrinterName, $targetDriverName, $targetPortN
     return [bool](Get-InstalledPrinter $targetPrinterName)
 }
 if (-not (Ensure-PrinterPort $portName $targetHost $portNumber)) {
+    Write-SetupLog ('port creation failed: ' + $portName)
     throw ($createPortError + $portName)
 }
+Write-SetupLog ('port ready: ' + $portName)
 $packageExpanded = $false
 $driverExists = Get-InstalledDriver $driverName
 if ($driverExists) { $driverName = $driverExists.Name }
@@ -2896,19 +2923,26 @@ if ((-not $driverExists) -and ($captMode -eq 1)) {
 }
 if ((-not $driverExists) -and (Test-Path -LiteralPath $driverArchivePath)) {
     try {
+        Write-SetupLog ('expanding driver package to ' + $driverTempRoot)
         Expand-ZipCompat $driverArchivePath $driverTempRoot
         $packageExpanded = $true
         $installedDriver = Install-DriverPackage $driverTempRoot $driverInfName $requestedDriverName
         if ($installedDriver) {
             $driverExists = Get-InstalledDriver $installedDriver.Name
             if ($driverExists) { $driverName = $driverExists.Name }
+        } else {
+            Write-SetupLog ('no INF in ' + $driverTempRoot + ' staged a driver matching ' + $requestedDriverName)
         }
     } catch {
+        Write-SetupLog ('driver package install failed: ' + $_.Exception.Message)
     }
 }
 $queueCreated = $false
 if ($driverExists) {
     $queueCreated = Ensure-PrinterQueue $printerName $driverName $portName
+    Write-SetupLog ('queue create: driver=' + $driverName + ' port=' + $portName + ' result=' + $queueCreated)
+} else {
+    Write-SetupLog ('no driver available; queue creation skipped')
 }
 )PS";
     psScriptTemplate += LR"PS(
@@ -2950,6 +2984,7 @@ if ((-not $printerInstalled) -and $queueCreated) {
     $printerInstalled = Get-InstalledPrinter $printerName
 }
 if ($printerInstalled) {
+    Write-SetupLog ('success: queue ready, driver=' + $driverName)
     [System.Windows.Forms.MessageBox]::Show(
         $successMessage,
         $successTitle,
@@ -2958,12 +2993,15 @@ if ($printerInstalled) {
     ) | Out-Null
     & $openPrintersFolder
 } else {
+    Write-SetupLog ('final: printerInstalled=' + [bool]$printerInstalled + ' driverExists=' + [bool]$driverExists + ' queueCreated=' + $queueCreated)
     $manualTitle = $missingTitle
     $manualMessage = $missingMessage
     if ($driverExists) {
         $manualTitle = $queueFailedTitle
         $manualMessage = $queueFailedMessage
     }
+    $setupLogPath = Join-Path -Path $env:TEMP -ChildPath 'PrtEasyServer_setup.log'
+    $manualMessage = $manualMessage.Replace('__SETUP_LOG_PATH__', $setupLogPath)
     [System.Windows.Forms.MessageBox]::Show(
         $manualMessage,
         $manualTitle,
