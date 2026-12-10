@@ -2335,34 +2335,16 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
 
     DeleteFileW(archivePath.c_str());
 
-    std::wstring zipScript =
-        L"$zipPath = " + QuoteForPowerShell(archivePath) + L"\n"
-        L"$sourcePath = " + QuoteForPowerShell(tempFiles) + L"\n"
-        L"if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }\n"
-        L"[System.IO.File]::WriteAllBytes($zipPath, [byte[]](80,75,5,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))\n"
-        L"$shell = New-Object -ComObject Shell.Application\n"
-        L"$zipNs = $shell.NameSpace($zipPath)\n"
-        L"$srcNs = $shell.NameSpace($sourcePath)\n"
-        L"if (($null -eq $zipNs) -or ($null -eq $srcNs)) { throw 'Shell.Application ZIP namespace unavailable.' }\n"
-        L"$expected = (Get-ChildItem -LiteralPath $sourcePath -File | Measure-Object).Count\n"
-        L"$zipNs.CopyHere($srcNs.Items(), 16)\n"
-        L"for ($i = 0; $i -lt 80; $i++) {\n"
-        L"    Start-Sleep -Milliseconds 500\n"
-        L"    if ($zipNs.Items().Count -ge $expected) { break }\n"
-        L"}\n";
-
-    DWORD exitCode = 0;
-    std::wstring output;
-    const bool ran = RunPowerShellScript(zipScript, &exitCode, &output);
-
-    DeleteDirectoryTree(tempRoot);
-
-    if (!ran || exitCode != 0 || !FileExists(archivePath)) {
+    std::wstring zipError;
+    if (!WriteZipArchiveForDirectory(tempFiles, archivePath, &zipError)) {
+        DeleteDirectoryTree(tempRoot);
         if (errorText) {
-            *errorText = output.empty() ? L"PowerShell ZIP creation failed." : output;
+            *errorText = zipError.empty() ? L"ZIP archive creation failed." : zipError;
         }
         return false;
     }
+
+    DeleteDirectoryTree(tempRoot);
     return true;
 }
 
@@ -2407,36 +2389,17 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
     }
 
     DeleteFileW(archivePath.c_str());
-    std::wstring zipScript =
-        L"$zipPath = " + QuoteForPowerShell(archivePath) + L"\n"
-        L"$sourcePath = " + QuoteForPowerShell(tempFiles) + L"\n"
-        L"if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }\n"
-        L"[System.IO.File]::WriteAllBytes($zipPath, [byte[]](80,75,5,6,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0))\n"
-        L"$shell = New-Object -ComObject Shell.Application\n"
-        L"$zipNs = $shell.NameSpace($zipPath)\n"
-        L"$srcNs = $shell.NameSpace($sourcePath)\n"
-        L"if (($null -eq $zipNs) -or ($null -eq $srcNs)) { throw 'Shell.Application ZIP namespace unavailable.' }\n"
-        L"$expected = (Get-ChildItem -LiteralPath $sourcePath -Recurse -File | Measure-Object).Count\n"
-        L"$zipNs.CopyHere($srcNs.Items(), 16)\n"
-        L"for ($i = 0; $i -lt 160; $i++) {\n"
-        L"    Start-Sleep -Milliseconds 500\n"
-        L"    if ((Get-ChildItem -LiteralPath $zipPath -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0) {\n"
-        L"        if ($zipNs.Items().Count -ge (Get-ChildItem -LiteralPath $sourcePath | Measure-Object).Count) { break }\n"
-        L"    }\n"
-        L"}\n";
 
-    DWORD exitCode = 0;
-    std::wstring output;
-    const bool ran = RunPowerShellScript(zipScript, &exitCode, &output);
-
-    DeleteDirectoryTree(tempRoot);
-
-    if (!ran || exitCode != 0 || !FileExists(archivePath)) {
+    std::wstring zipError;
+    if (!WriteZipArchiveForDirectory(tempFiles, archivePath, &zipError)) {
+        DeleteDirectoryTree(tempRoot);
         if (errorText) {
-            *errorText = output.empty() ? L"PowerShell ZIP creation failed for the driver folder." : output;
+            *errorText = zipError.empty() ? L"ZIP archive creation failed for the driver folder." : zipError;
         }
         return false;
     }
+
+    DeleteDirectoryTree(tempRoot);
     return true;
 }
 

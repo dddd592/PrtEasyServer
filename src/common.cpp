@@ -296,6 +296,240 @@ std::vector<std::wstring> EnumerateFilesRecursive(const std::wstring& rootPath) 
     return files;
 }
 
+// --- Native ZIP writer (stored entries + CRC32) ---------------------------
+// Replaces the former PowerShell + Shell.Application (zipfldr) approach,
+// which is unreliable on Windows 7 (PowerShell 2.0). Pure Win32, works on
+// Windows 7 through Windows 11 with identical behaviour.
+
+namespace {
+
+void AppendLe16(std::string& buffer, unsigned short value) {
+    buffer.push_back(static_cast<char>(value & 0xFF));
+    buffer.push_back(static_cast<char>((value >> 8) & 0xFF));
+}
+
+void AppendLe32(std::string& buffer, unsigned int value) {
+    buffer.push_back(static_cast<char>(value & 0xFF));
+    buffer.push_back(static_cast<char>((value >> 8) & 0xFF));
+    buffer.push_back(static_cast<char>((value >> 16) & 0xFF));
+    buffer.push_back(static_cast<char>((value >> 24) & 0xFF));
+}
+
+// Feeds bytes into a running CRC-32 (ZIP) state. Start with 0xFFFFFFFF,
+// finish with a final XOR of 0xFFFFFFFF.
+unsigned int Crc32Feed(unsigned int state, const unsigned char* data, std::size_t size) {
+    static unsigned int table[256];
+    static bool initialized = false;
+    if (!initialized) {
+        for (unsigned int i = 0; i < 256; ++i) {
+            unsigned int c = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        initialized = true;
+    }
+    unsigned int c = state;
+    for (std::size_t i = 0; i < size; ++i) {
+        c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    }
+    return c;
+}
+
+} // namespace
+
+bool WriteZipArchiveForDirectory(const std::wstring& sourceDirectory,
+                                 const std::wstring& zipPath,
+                                 std::wstring* errorText) {
+    if (!DirectoryExists(sourceDirectory)) {
+        if (errorText) {
+            *errorText = L"ZIP source folder does not exist.";
+        }
+        return false;
+    }
+
+    const std::vector<std::wstring> files = EnumerateFilesRecursive(sourceDirectory);
+    if (files.empty()) {
+        if (errorText) {
+            *errorText = L"No files were found for ZIP packaging.";
+        }
+        return false;
+    }
+
+    SYSTEMTIME systemTime;
+    ::GetLocalTime(&systemTime);
+    const unsigned short dosTime = static_cast<unsigned short>(
+        ((systemTime.wHour & 0x1F) << 11) | ((systemTime.wMinute & 0x3F) << 5) |
+        ((systemTime.wSecond / 2) & 0x1F));
+    const unsigned short dosDate = static_cast<unsigned short>(
+        (((std::max(1980, static_cast<int>(systemTime.wYear)) - 1980) & 0x7F) << 9) |
+        ((systemTime.wMonth & 0x0F) << 5) | (systemTime.wDay & 0x1F));
+
+    std::ofstream out(zipPath, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (errorText) {
+            *errorText = L"Unable to create the ZIP archive file.";
+        }
+        return false;
+    }
+
+    struct CentralRecord {
+        std::string name;
+        unsigned int crc = 0;
+        unsigned int size = 0;
+        unsigned int offset = 0;
+        unsigned short flags = 0;
+    };
+    std::vector<CentralRecord> central;
+    unsigned int currentOffset = 0;
+    std::vector<unsigned char> data;
+
+    for (const std::wstring& filePath : files) {
+        if (filePath.size() <= sourceDirectory.size()) {
+            continue;
+        }
+        std::wstring relative = filePath.substr(sourceDirectory.size());
+        while (!relative.empty() && (relative.front() == L'\\' || relative.front() == L'/')) {
+            relative.erase(relative.begin());
+        }
+        if (relative.empty()) {
+            continue;
+        }
+        for (wchar_t& ch : relative) {
+            if (ch == L'\\') {
+                ch = L'/';
+            }
+        }
+
+        const std::string nameUtf8 = WideToUtf8(relative);
+        const bool nonAscii = std::any_of(nameUtf8.begin(), nameUtf8.end(),
+                                          [](unsigned char c) { return c >= 0x80; });
+        const unsigned short flags = nonAscii ? 0x0800u : 0u; // bit 11: UTF-8 name
+
+        HANDLE handle = ::CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            out.close();
+            if (errorText) {
+                *errorText = L"Failed to open file for ZIP packaging: " + relative;
+            }
+            return false;
+        }
+        DWORD highSize = 0;
+        const DWORD lowSize = ::GetFileSize(handle, &highSize);
+        if (lowSize == INVALID_FILE_SIZE || highSize != 0) {
+            ::CloseHandle(handle);
+            out.close();
+            if (errorText) {
+                *errorText = L"File too large for ZIP packaging: " + relative;
+            }
+            return false;
+        }
+        data.resize(static_cast<std::size_t>(lowSize));
+        DWORD totalRead = 0;
+        while (totalRead < lowSize) {
+            DWORD readBytes = 0;
+            if (!::ReadFile(handle, data.data() + totalRead, lowSize - totalRead, &readBytes, nullptr) ||
+                readBytes == 0) {
+                ::CloseHandle(handle);
+                out.close();
+                if (errorText) {
+                    *errorText = L"Failed to read file for ZIP packaging: " + relative;
+                }
+                return false;
+            }
+            totalRead += readBytes;
+        }
+        ::CloseHandle(handle);
+
+        unsigned int crcState = Crc32Feed(0xFFFFFFFFu, data.data(), data.size());
+        const unsigned int crc = crcState ^ 0xFFFFFFFFu;
+        const unsigned int size = static_cast<unsigned int>(data.size());
+
+        CentralRecord record;
+        record.name = nameUtf8;
+        record.crc = crc;
+        record.size = size;
+        record.offset = currentOffset;
+        record.flags = flags;
+
+        std::string localHeader;
+        AppendLe32(localHeader, 0x04034b50u);          // local file header signature
+        AppendLe16(localHeader, 20);                   // version needed to extract
+        AppendLe16(localHeader, flags);
+        AppendLe16(localHeader, 0);                    // method: stored
+        AppendLe16(localHeader, dosTime);
+        AppendLe16(localHeader, dosDate);
+        AppendLe32(localHeader, crc);
+        AppendLe32(localHeader, size);                 // compressed size
+        AppendLe32(localHeader, size);                 // uncompressed size
+        AppendLe16(localHeader, static_cast<unsigned short>(nameUtf8.size()));
+        AppendLe16(localHeader, 0);                    // extra field length
+        localHeader += nameUtf8;
+
+        out.write(localHeader.data(), static_cast<std::streamsize>(localHeader.size()));
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        if (!out) {
+            if (errorText) {
+                *errorText = L"Failed writing to the ZIP archive.";
+            }
+            return false;
+        }
+
+        currentOffset += static_cast<unsigned int>(localHeader.size()) + size;
+        central.push_back(record);
+        data.clear();
+        data.shrink_to_fit();
+    }
+
+    const unsigned int centralStartOffset = currentOffset;
+    for (const CentralRecord& record : central) {
+        std::string header;
+        AppendLe32(header, 0x02014b50u);               // central directory signature
+        AppendLe16(header, 20);                        // version made by
+        AppendLe16(header, 20);                        // version needed to extract
+        AppendLe16(header, record.flags);
+        AppendLe16(header, 0);                         // method: stored
+        AppendLe16(header, dosTime);
+        AppendLe16(header, dosDate);
+        AppendLe32(header, record.crc);
+        AppendLe32(header, record.size);               // compressed size
+        AppendLe32(header, record.size);               // uncompressed size
+        AppendLe16(header, static_cast<unsigned short>(record.name.size()));
+        AppendLe16(header, 0);                         // extra field length
+        AppendLe16(header, 0);                         // comment length
+        AppendLe16(header, 0);                         // disk number start
+        AppendLe16(header, 0);                         // internal attributes
+        AppendLe32(header, 0);                         // external attributes
+        AppendLe32(header, record.offset);             // relative offset of local header
+        header += record.name;
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        currentOffset += static_cast<unsigned int>(header.size());
+    }
+    const unsigned int centralSize = currentOffset - centralStartOffset;
+
+    std::string eocd;
+    AppendLe32(eocd, 0x06054b50u);                     // end of central directory
+    AppendLe16(eocd, 0);                               // disk number
+    AppendLe16(eocd, 0);                               // disk with central directory
+    AppendLe16(eocd, static_cast<unsigned short>(central.size()));
+    AppendLe16(eocd, static_cast<unsigned short>(central.size()));
+    AppendLe32(eocd, centralSize);
+    AppendLe32(eocd, centralStartOffset);
+    AppendLe16(eocd, 0);                               // comment length
+    out.write(eocd.data(), static_cast<std::streamsize>(eocd.size()));
+
+    out.close();
+    if (!out) {
+        if (errorText) {
+            *errorText = L"Failed flushing the ZIP archive to disk.";
+        }
+        return false;
+    }
+    return true;
+}
+
 std::wstring ReadUtf8File(const std::wstring& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input.is_open()) {
