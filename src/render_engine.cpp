@@ -753,8 +753,20 @@ bool DrawImagePage(void* graphics,
         }
         const float offsetX = std::max(0.0f, (pageWidth - sheetWidth) / 2.0f);
         const float offsetY = std::max(0.0f, (pageHeight - sheetHeight) / 2.0f);
+        // offsetX/offsetY (and the sheet raster itself) are measured from the
+        // physical page corner, but StretchBlt takes printer-DC coordinates,
+        // whose origin is the printable-area corner — the sheet corner sits
+        // at -PHYSICALOFFSETX/-PHYSICALOFFSETY. Translate by the hardware
+        // margin so the raster lands on the sheet 1:1 and the driver clips
+        // only the real hard margins. Without this translation the raster is
+        // shifted right/down by one hard margin and TWICE the hard margin is
+        // clipped off the right/bottom edge (observed live: the rightmost
+        // table border disappeared on the HP M125-M126 PCLmS queue while the
+        // RAW-passthrough P1106 queue printed the same job complete).
+        const float blitX = offsetX - geometry.originX;
+        const float blitY = offsetY - geometry.originY;
         if (!BlitRasterPage(printerDc, bottomUpPixels, page.pixelWidth, page.pixelHeight,
-                            offsetX, offsetY, sheetWidth, sheetHeight)) {
+                            blitX, blitY, sheetWidth, sheetHeight)) {
             return false;
         }
         return true;
