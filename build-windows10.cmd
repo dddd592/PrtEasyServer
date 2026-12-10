@@ -38,6 +38,14 @@ cl.exe /nologo /std:c++17 /EHsc /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN
   /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT Comctl32.lib Comdlg32.lib Advapi32.lib User32.lib Gdi32.lib Gdiplus.lib Shell32.lib Shlwapi.lib Winspool.lib Ws2_32.lib Iphlpapi.lib Ole32.lib XpsPrint.lib
 if errorlevel 1 goto :failed
 
+REM Native devmode applier shipped inside client driver packages. Console
+REM subsystem on purpose: the setup script captures its diagnostic output.
+cl.exe /nologo /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /MT /O2 /utf-8 ^
+  src\devmode_apply.cpp ^
+  /Fe"build\PrtEasyServer-DevmodeApply.exe" /Fo"build\obj\devmode_apply.obj" ^
+  /link /SUBSYSTEM:CONSOLE /DYNAMICBASE /NXCOMPAT Shell32.lib Winspool.lib
+if errorlevel 1 goto :failed
+
 REM Post-build sanity check: verify the produced EXE is really x64 (PE machine
 REM 0x8664). Guards against a 32-bit toolchain slipping through the env check.
 powershell -NoProfile -Command "$fs=[IO.File]::OpenRead('build\PrtEasyServer-Custom.exe'); $br=New-Object IO.BinaryReader($fs); $fs.Seek(0x3C,'Begin')|Out-Null; $off=$br.ReadInt32(); $fs.Seek($off+4,'Begin')|Out-Null; $m=$br.ReadUInt16(); $fs.Close(); exit [int]($m -ne 0x8664)"

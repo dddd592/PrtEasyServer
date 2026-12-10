@@ -2376,6 +2376,16 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
                       static_cast<std::streamsize>(devmodeBlob.size()));
             out.close();
         }
+        // Ship the native devmode applier next to the payload so the client
+        // setup script can apply preferences without PowerShell marshaling
+        // (which crashed with 0xC0000374/0xC0000005 on some systems).
+        const std::wstring helperSource =
+            JoinPath(GetModuleDirectory(), L"PrtEasyServer-DevmodeApply.exe");
+        if (FileExists(helperSource)) {
+            CopyFileW(helperSource.c_str(),
+                      JoinPath(tempFiles, L"PrtEasyServer-DevmodeApply.exe").c_str(),
+                      FALSE);
+        }
     }
 
     std::wstring zipError;
@@ -2441,6 +2451,16 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
             out.write(reinterpret_cast<const char*>(devmodeBlob.data()),
                       static_cast<std::streamsize>(devmodeBlob.size()));
             out.close();
+        }
+        // Ship the native devmode applier next to the payload so the client
+        // setup script can apply preferences without PowerShell marshaling
+        // (which crashed with 0xC0000374/0xC0000005 on some systems).
+        const std::wstring helperSource =
+            JoinPath(GetModuleDirectory(), L"PrtEasyServer-DevmodeApply.exe");
+        if (FileExists(helperSource)) {
+            CopyFileW(helperSource.c_str(),
+                      JoinPath(tempFiles, L"PrtEasyServer-DevmodeApply.exe").c_str(),
+                      FALSE);
         }
     }
 
@@ -2894,6 +2914,22 @@ function Install-PrinterPackage($rootPath, $expectedInfName, $modelNames, $targe
     return $null
 }
 function Apply-PrinterDevmode($printerName, $devmodePath) {
+    # Preferred: native helper shipped next to the payload (correct struct
+    # layouts + zeroed slack; avoids PowerShell marshaler crashes such as
+    # 0xC0000374 heap corruption and 0xC0000005 access violation).
+    $helper = Join-Path -Path (Split-Path -Parent $devmodePath) -ChildPath 'PrtEasyServer-DevmodeApply.exe'
+    if (Test-Path -LiteralPath $helper) {
+        try {
+            $lines = @(& $helper $printerName $devmodePath 2>&1 | ForEach-Object { [string]$_ })
+            Write-SetupLog ('devmode helper: ' + ($lines -join ' | '))
+        } catch {
+            Write-SetupLog ('devmode helper failed: ' + $_.Exception.Message)
+        }
+        return
+    }
+    # Fallback: inline P/Invoke. PRINTER_INFO_8W/9W are pointer-only structs
+    # ({ DEVMODEW *pDevMode; }): the pointer sits at offset 0, with generous
+    # zeroed slack around both buffers.
     try {
         $bytes = [System.IO.File]::ReadAllBytes($devmodePath)
         if (($null -eq $bytes) -or ($bytes.Length -lt 72)) {
@@ -2942,18 +2978,12 @@ public static class PrtDevmode {
                 Write-SetupLog ('devmode apply skipped: driver expects ' + $required + ' bytes, payload is ' + $bytes.Length)
                 return
             }
-            $dmBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
+            $dmBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length + 64)
             try {
                 [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $dmBuffer, $bytes.Length)
-                $infoBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal([System.IntPtr]::Size * 2)
+                $infoBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal(256)
                 try {
-                    # PRINTER_INFO_8W = { DWORD Flags; DEVMODEW *pDevMode; }:
-                    # 8 bytes on x86, 16 bytes on x64 (the pointer sits behind
-                    # a padded DWORD). Allocating only IntPtr.Size made the
-                    # RPC marshaler read past the buffer, crashing
-                    # powershell.exe with 0xC0000374 heap corruption.
-                    [System.Runtime.InteropServices.Marshal]::WriteInt32($infoBuffer, 0, 0)
-                    [System.Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, [System.IntPtr]::Size, $dmBuffer)
+                    [System.Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, 0, $dmBuffer)
                     $okGlobal = [PrtDevmode]::SetPrinter($hPrinter, 8, $infoBuffer, 0)
                     $okPerUser = [PrtDevmode]::SetPrinter($hPrinter, 9, $infoBuffer, 0)
                     Write-SetupLog ('devmode applied: global=' + $okGlobal + ' perUser=' + $okPerUser)

@@ -75,9 +75,8 @@ try {
         Log 'step5: AllocHGlobal + Marshal.Copy'
         $dmBuffer = [Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
         [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $dmBuffer, $bytes.Length)
-        $infoBuffer = [Runtime.InteropServices.Marshal]::AllocHGlobal([IntPtr]::Size * 2)
-        [Runtime.InteropServices.Marshal]::WriteInt32($infoBuffer, 0, 0)
-        [Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, [IntPtr]::Size, $dmBuffer)
+        $infoBuffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(256)
+        [Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, 0, $dmBuffer)
         Log ('step5 OK (required=' + $required + ' payload=' + $bytes.Length + ')')
         if ($required -eq $bytes.Length) {
             Log 'step6: SetPrinter level 8 (global defaults)'
