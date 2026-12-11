@@ -3357,11 +3357,22 @@ if ((-not $driverExists) -and ($captMode -eq 1)) {
         if ($candidate) { $driverName = $candidate.Name; $driverExists = $candidate; break }
     }
 }
-if ((-not $driverExists) -and (Test-Path -LiteralPath $driverArchivePath)) {
+# Expand the package whenever it exists — not only when the driver is
+# missing: the server's printing preferences (printer_devmode.bin /
+# printer_forms.bin) live inside the package and must be applied even on
+# re-runs where the driver is already staged, otherwise repeated installs
+# silently keep factory-default preferences.
+if (Test-Path -LiteralPath $driverArchivePath) {
     try {
         Write-SetupLog ('expanding driver package to ' + $driverTempRoot)
         Expand-ZipCompat $driverArchivePath $driverTempRoot
         $packageExpanded = $true
+    } catch {
+        Write-SetupLog ('driver package expand failed: ' + $_.Exception.Message)
+    }
+}
+if ((-not $driverExists) -and $packageExpanded) {
+    try {
         $installedDriver = Install-DriverPackage $driverTempRoot $driverInfName $requestedDriverName
         if ($installedDriver) {
             $driverExists = Get-InstalledDriver $installedDriver.Name
