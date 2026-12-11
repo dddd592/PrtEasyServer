@@ -171,7 +171,9 @@ $defaults.DesiredAccess = $PRINTER_ALL_ACCESS
 
 $h = [IntPtr]::Zero
 if (-not [FormDeleter]::OpenPrinterW($PrinterName, [ref]$h, [ref]$defaults)) {
-    Write-Error "OpenPrinter 失败: $PrinterName (错误码 $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+    Write-Host "OpenPrinter 失败: $PrinterName (错误码 $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+    Write-Host "请确认打印机名是否正确，以及是否以管理员身份运行。"
+    Read-Host '按回车键关闭窗口' | Out-Null
     exit 1
 }
 
@@ -186,3 +188,4 @@ foreach ($name in $junkForms) {
 }
 [FormDeleter]::ClosePrinter($h) | Out-Null
 Write-Host "完成: 删除 $deleted 个, 本来就没有 $missing 个, 失败 $failed 个"
+Read-Host '按回车键关闭窗口' | Out-Null
