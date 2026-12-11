@@ -43,7 +43,7 @@ REM subsystem on purpose: the setup script captures its diagnostic output.
 cl.exe /nologo /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /MT /O2 /utf-8 ^
   src\devmode_apply.cpp ^
   /Fe"build\PrtEasyServer-DevmodeApply.exe" /Fo"build\obj\devmode_apply.obj" ^
-  /link /SUBSYSTEM:CONSOLE /DYNAMICBASE /NXCOMPAT Shell32.lib Winspool.lib
+  /link /SUBSYSTEM:CONSOLE /DYNAMICBASE /NXCOMPAT Shell32.lib Winspool.lib Advapi32.lib
 if errorlevel 1 goto :failed
 
 REM Post-build sanity check: verify the produced EXE is really x64 (PE machine

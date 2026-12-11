@@ -2561,9 +2561,128 @@ std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
     return blob;
 }
 
+// Serialize the queue's driver-private registry data. Seagull/TSC drivers
+// keep the named label stocks shown on the driver's Stock tab (卷), saved
+// presets, cleaning and status options under HKLM\...\Printers\<queue>\
+// PrinterDriverData\Settings and \Presets — none of that lives in the
+// DEVMODE, so a DEVMODE-only payload silently drops named stocks on clients.
+// Only those two subtrees are exported; OS-managed siblings (DsDriver,
+// DsSpooler, PnPData) are left alone. Wire format: uint32 entry count; per
+// entry: uint32 subkey path char count, UTF-16 path relative to
+// PrinterDriverData, uint32 value name char count, UTF-16 name, uint32
+// registry type, uint32 data length, data bytes.
+struct DriverDataEntry {
+    std::wstring subPath;
+    std::wstring name;
+    DWORD type = 0;
+    std::vector<unsigned char> data;
+};
+
+static void CollectDriverDataEntries(const std::wstring& fullPath,
+                                     const std::wstring& subPath,
+                                     std::vector<DriverDataEntry>& entries) {
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, fullPath.c_str(), 0,
+                        KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD valueCount = 0;
+    DWORD maxValueNameLen = 0;
+    if (::RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                           &valueCount, &maxValueNameLen, nullptr, nullptr, nullptr) == ERROR_SUCCESS &&
+        valueCount > 0) {
+        std::vector<wchar_t> nameBuf(static_cast<std::size_t>(maxValueNameLen) + 1, L'\0');
+        for (DWORD i = 0; i < valueCount; ++i) {
+            DWORD nameLen = static_cast<DWORD>(nameBuf.size());
+            DWORD type = 0;
+            DWORD dataLen = 0;
+            if (::RegEnumValueW(key, i, nameBuf.data(), &nameLen, nullptr, &type,
+                                nullptr, &dataLen) != ERROR_SUCCESS) {
+                continue;
+            }
+            if (type != REG_SZ && type != REG_EXPAND_SZ && type != REG_BINARY &&
+                type != REG_DWORD && type != REG_QWORD) {
+                continue;
+            }
+            DriverDataEntry entry;
+            entry.subPath = subPath;
+            entry.name.assign(nameBuf.data(), nameLen);
+            entry.type = type;
+            entry.data.assign(dataLen, 0);
+            DWORD got = dataLen;
+            if (dataLen > 0 &&
+                ::RegQueryValueExW(key, entry.name.c_str(), nullptr, nullptr,
+                                   entry.data.data(), &got) != ERROR_SUCCESS) {
+                continue;
+            }
+            entry.data.resize(got);
+            entries.push_back(std::move(entry));
+        }
+    }
+    DWORD subkeyCount = 0;
+    DWORD maxSubkeyLen = 0;
+    if (::RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, &subkeyCount, &maxSubkeyLen,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS &&
+        subkeyCount > 0) {
+        std::vector<wchar_t> subBuf(static_cast<std::size_t>(maxSubkeyLen) + 1, L'\0');
+        for (DWORD i = 0; i < subkeyCount; ++i) {
+            DWORD subLen = static_cast<DWORD>(subBuf.size());
+            if (::RegEnumKeyExW(key, i, subBuf.data(), &subLen, nullptr,
+                                nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                continue;
+            }
+            const std::wstring child(subBuf.data(), subLen);
+            const std::wstring childSub = subPath.empty() ? child : subPath + L"\\" + child;
+            CollectDriverDataEntries(fullPath + L"\\" + child, childSub, entries);
+        }
+    }
+    ::RegCloseKey(key);
+}
+
+std::vector<unsigned char> ExportQueueDriverData(const std::wstring& printerName) {
+    std::vector<unsigned char> blob;
+    if (printerName.empty()) {
+        return blob;
+    }
+    const std::wstring driverDataRoot =
+        L"SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\" + printerName + L"\\PrinterDriverData";
+    std::vector<DriverDataEntry> entries;
+    CollectDriverDataEntries(driverDataRoot + L"\\Settings", L"Settings", entries);
+    CollectDriverDataEntries(driverDataRoot + L"\\Presets", L"Presets", entries);
+    if (entries.empty()) {
+        return blob;
+    }
+    auto append = [&blob](const void* data, std::size_t size) {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(data);
+        blob.insert(blob.end(), p, p + size);
+    };
+    auto appendString = [&blob, &append](const std::wstring& text) {
+        const DWORD chars = static_cast<DWORD>(text.size());
+        append(&chars, sizeof(chars));
+        if (chars > 0) {
+            append(text.data(), chars * sizeof(wchar_t));
+        }
+    };
+    const DWORD count = static_cast<DWORD>(entries.size());
+    append(&count, sizeof(count));
+    for (const DriverDataEntry& entry : entries) {
+        appendString(entry.subPath);
+        appendString(entry.name);
+        append(&entry.type, sizeof(entry.type));
+        const DWORD dataLen = static_cast<DWORD>(entry.data.size());
+        append(&dataLen, sizeof(dataLen));
+        if (dataLen > 0) {
+            append(entry.data.data(), entry.data.size());
+        }
+    }
+    return blob;
+}
+
 bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& info, const std::wstring& archivePath,
                                                     const std::vector<unsigned char>& devmodeBlob,
-                                                    const std::vector<unsigned char>& formsBlob, std::wstring* errorText) const {
+                                                    const std::vector<unsigned char>& formsBlob,
+                                                    const std::vector<unsigned char>& driverDataBlob,
+                                                    std::wstring* errorText) const {
     const std::wstring tempRoot = JoinPath(GetEnvVar(L"TEMP").empty() ? L"C:\\Windows\\Temp" : GetEnvVar(L"TEMP"),
                                            L"PrtEasyServer_" + SanitizeToken(info.driverName) + L"_" + std::to_wstring(::GetTickCount()));
     const std::wstring tempFiles = JoinPath(tempRoot, L"files");
@@ -2614,7 +2733,21 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
             out.close();
         }
     }
-    if ((!devmodeBlob.empty()) || (!formsBlob.empty())) {
+    if (!driverDataBlob.empty()) {
+        // Driver-private registry payload (named label stocks, presets,
+        // cleaning/status options of e.g. Seagull/TSC drivers, which live in
+        // PrinterDriverData and not in the DEVMODE): the helper imports the
+        // values into the client queue's registry before applying the
+        // preferences.
+        const std::wstring driverDataPath = JoinPath(tempFiles, L"printer_driverdata.bin");
+        std::ofstream out(driverDataPath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(driverDataBlob.data()),
+                      static_cast<std::streamsize>(driverDataBlob.size()));
+            out.close();
+        }
+    }
+    if ((!devmodeBlob.empty()) || (!formsBlob.empty()) || (!driverDataBlob.empty())) {
         // Ship the native devmode applier next to the payload so the client
         // setup script can apply preferences without PowerShell marshaling
         // (which crashed with 0xC0000374/0xC0000005 on some systems).
@@ -2642,7 +2775,9 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
 
 bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFolder, const std::wstring& archivePath,
                                                   const std::vector<unsigned char>& devmodeBlob,
-                                                  const std::vector<unsigned char>& formsBlob, std::wstring* errorText) const {
+                                                  const std::vector<unsigned char>& formsBlob,
+                                                  const std::vector<unsigned char>& driverDataBlob,
+                                                  std::wstring* errorText) const {
     if (!DirectoryExists(sourceFolder)) {
         if (errorText) {
             *errorText = L"Driver source folder does not exist.";
@@ -2705,7 +2840,21 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
             out.close();
         }
     }
-    if ((!devmodeBlob.empty()) || (!formsBlob.empty())) {
+    if (!driverDataBlob.empty()) {
+        // Driver-private registry payload (named label stocks, presets,
+        // cleaning/status options of e.g. Seagull/TSC drivers, which live in
+        // PrinterDriverData and not in the DEVMODE): the helper imports the
+        // values into the client queue's registry before applying the
+        // preferences.
+        const std::wstring driverDataPath = JoinPath(tempFiles, L"printer_driverdata.bin");
+        std::ofstream out(driverDataPath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(driverDataBlob.data()),
+                      static_cast<std::streamsize>(driverDataBlob.size()));
+            out.close();
+        }
+    }
+    if ((!devmodeBlob.empty()) || (!formsBlob.empty()) || (!driverDataBlob.empty())) {
         // Ship the native devmode applier next to the payload so the client
         // setup script can apply preferences without PowerShell marshaling
         // (which crashed with 0xC0000374/0xC0000005 on some systems).
@@ -2753,8 +2902,10 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
     // Failure is non-fatal: the archive simply ships without a devmode payload.
     const std::vector<unsigned char> devmodeBlob = ExportQueueDevmode(entry.printerName);
     const std::vector<unsigned char> formsBlob = ExportQueueForms(entry.printerName);
+    const std::vector<unsigned char> driverDataBlob = ExportQueueDriverData(entry.printerName);
     const std::wstring devmodeCachePath = finalPath + L".devmode";
     const std::wstring formsCachePath = finalPath + L".forms";
+    const std::wstring driverDataCachePath = finalPath + L".driverdata";
 
     if (FileExists(finalPath)) {
         bool upToDate = true;
@@ -2786,6 +2937,23 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
             }
         }
         if (upToDate) {
+            // Same staleness rule for the driver-registry payload.
+            std::ifstream in(driverDataCachePath, std::ios::binary | std::ios::ate);
+            const std::streamoff cachedSize = in ? in.tellg() : std::streamoff(-1);
+            const bool dataMatch = (driverDataBlob.empty() && cachedSize <= 0) ||
+                                   (!driverDataBlob.empty() && cachedSize ==
+                                       static_cast<std::streamoff>(driverDataBlob.size()));
+            if (dataMatch && !driverDataBlob.empty()) {
+                std::ifstream contents(driverDataCachePath, std::ios::binary);
+                std::vector<unsigned char> cached;
+                cached.assign(std::istreambuf_iterator<char>(contents),
+                              std::istreambuf_iterator<char>());
+                upToDate = (cached == driverDataBlob);
+            } else {
+                upToDate = dataMatch;
+            }
+        }
+        if (upToDate) {
             return true;
         }
         // Queue settings changed since the archive was built — rebuild it.
@@ -2808,18 +2976,18 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
 
     bool ok = false;
     if (preferFullFolder) {
-        ok = CreateDriverArchiveFromFolder(info.sourceFolder, finalPath, devmodeBlob, formsBlob, &createError);
+        ok = CreateDriverArchiveFromFolder(info.sourceFolder, finalPath, devmodeBlob, formsBlob, driverDataBlob, &createError);
         if (!ok && IsDriverStoreDirectory(info.sourceFolder)) {
             // DriverStore folder should have been enough; fall back only as last resort.
             std::wstring manifestError;
-            if (CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, formsBlob, &manifestError)) {
+            if (CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, formsBlob, driverDataBlob, &manifestError)) {
                 ok = true;
             } else if (createError.empty()) {
                 createError = manifestError;
             }
         }
     } else {
-        ok = CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, formsBlob, &createError);
+        ok = CreateDriverArchiveFromManifest(info, finalPath, devmodeBlob, formsBlob, driverDataBlob, &createError);
     }
 
     if (!ok) {
@@ -2841,6 +3009,13 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
         if (out) {
             out.write(reinterpret_cast<const char*>(formsBlob.data()),
                       static_cast<std::streamsize>(formsBlob.size()));
+        }
+    }
+    if (!driverDataBlob.empty()) {
+        std::ofstream out(driverDataCachePath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(driverDataBlob.data()),
+                      static_cast<std::streamsize>(driverDataBlob.size()));
         }
     }
     return true;
@@ -3195,16 +3370,18 @@ function Install-PrinterPackage($rootPath, $expectedInfName, $modelNames, $targe
     }
     return $null
 }
-function Apply-PrinterDevmode($printerName, $devmodePath, $formsPath) {
+function Apply-PrinterDevmode($printerName, $devmodePath, $formsPath, $driverDataPath) {
     # Preferred: native helper shipped next to the payload (correct struct
     # layouts + zeroed slack; avoids PowerShell marshaler crashes such as
     # 0xC0000374 heap corruption and 0xC0000005 access violation). It also
-    # recreates the server's user-defined paper forms before applying.
+    # recreates the server's user-defined paper forms and imports the
+    # driver-private registry data (named label stocks etc.) before applying.
     $helper = Join-Path -Path (Split-Path -Parent $devmodePath) -ChildPath 'PrtEasyServer-DevmodeApply.exe'
     if (Test-Path -LiteralPath $helper) {
         try {
             $helperArgs = @($printerName, $devmodePath)
             if (($null -ne $formsPath) -and (Test-Path -LiteralPath $formsPath)) { $helperArgs += $formsPath }
+            if (($null -ne $driverDataPath) -and (Test-Path -LiteralPath $driverDataPath)) { $helperArgs += $driverDataPath }
             $lines = @(& $helper @helperArgs 2>&1 | ForEach-Object { [string]$_ })
             Write-SetupLog ('devmode helper: ' + ($lines -join ' | '))
         } catch {
@@ -3422,9 +3599,10 @@ if ($packageExpanded) {
     try {
         $devmodePath = Join-Path -Path $driverTempRoot -ChildPath 'printer_devmode.bin'
         $formsPath = Join-Path -Path $driverTempRoot -ChildPath 'printer_forms.bin'
+        $driverDataPath = Join-Path -Path $driverTempRoot -ChildPath 'printer_driverdata.bin'
         if (Test-Path -LiteralPath $devmodePath) {
             if (Get-InstalledPrinter $printerName) {
-                Apply-PrinterDevmode $printerName $devmodePath $formsPath
+                Apply-PrinterDevmode $printerName $devmodePath $formsPath $driverDataPath
             } else {
                 Write-SetupLog 'devmode skipped: queue not present'
             }

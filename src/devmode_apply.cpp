@@ -14,6 +14,7 @@
 // plus generous zeroed slack so any marshaler scribble stays in-bounds.
 //
 // Usage: PrtEasyServer-DevmodeApply.exe <printerName> <printer_devmode.bin>
+//        [printer_forms.bin] [printer_driverdata.bin]
 // Exit codes: 0 applied, else failed (diagnostic line on stdout).
 
 #define WIN32_LEAN_AND_MEAN
@@ -22,13 +23,14 @@
 #include <shellapi.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 int main() {
     int argcW = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argcW);
     if (!argv || argcW < 3) {
-        printf("usage: PrtEasyServer-DevmodeApply <printer> <printer_devmode.bin>\n");
+        printf("usage: PrtEasyServer-DevmodeApply <printer> <printer_devmode.bin> [forms] [driverdata]\n");
         return 2;
     }
     const wchar_t* printerName = argv[1];
@@ -138,6 +140,95 @@ int main() {
             } else {
                 fclose(ff);
                 printf("forms-read-failed\n");
+            }
+        }
+    }
+
+    // Optional fourth argument: printer_driverdata.bin with the server
+    // queue's driver-private registry data (Seagull/TSC named label stocks,
+    // presets, cleaning/status options live under PrinterDriverData and are
+    // not part of the DEVMODE). Values are merged in: existing ones are
+    // overwritten, others are left untouched, nothing is deleted.
+    if (argcW >= 5) {
+        FILE* fd = _wfopen(argv[4], L"rb");
+        if (!fd) {
+            printf("driverdata-open-failed\n");
+        } else {
+            fseek(fd, 0, SEEK_END);
+            long dlen = ftell(fd);
+            fseek(fd, 0, SEEK_SET);
+            std::vector<unsigned char> dbytes(static_cast<size_t>(dlen));
+            bool dataOk = dlen >= 4 &&
+                          fread(dbytes.data(), 1, dbytes.size(), fd) == dbytes.size();
+            fclose(fd);
+            if (!dataOk) {
+                printf("driverdata-read-failed\n");
+            } else {
+                std::wstring baseSubKey =
+                    std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\") +
+                    printerName + L"\\PrinterDriverData";
+                size_t dpos = 0;
+                DWORD entryCount = 0;
+                memcpy(&entryCount, &dbytes[dpos], sizeof(entryCount));
+                dpos += sizeof(entryCount);
+                int written = 0;
+                int ddFailed = 0;
+                auto readDword = [&](DWORD* out) {
+                    if (dpos + sizeof(DWORD) > dbytes.size()) return false;
+                    memcpy(out, &dbytes[dpos], sizeof(DWORD));
+                    dpos += sizeof(DWORD);
+                    return true;
+                };
+                auto readString = [&](std::wstring* out) {
+                    DWORD chars = 0;
+                    if (!readDword(&chars)) return false;
+                    if (dpos + chars * sizeof(wchar_t) > dbytes.size()) return false;
+                    out->assign(reinterpret_cast<const wchar_t*>(&dbytes[dpos]), chars);
+                    dpos += chars * sizeof(wchar_t);
+                    return true;
+                };
+                for (DWORD e = 0; e < entryCount && dpos < dbytes.size(); ++e) {
+                    std::wstring subPath;
+                    std::wstring valueName;
+                    DWORD type = 0;
+                    DWORD dataLen = 0;
+                    if (!readString(&subPath) || !readString(&valueName) ||
+                        !readDword(&type) || !readDword(&dataLen) ||
+                        dpos + dataLen > dbytes.size()) {
+                        ddFailed++;
+                        break;
+                    }
+                    // Defensive: only write inside the two exported subtrees.
+                    const bool allowed = (subPath.compare(0, 8, L"Settings") == 0) ||
+                                         (subPath.compare(0, 7, L"Presets") == 0);
+                    if (!allowed || valueName.empty() || dataLen > 16 * 1024 * 1024) {
+                        dpos += dataLen;
+                        ddFailed++;
+                        continue;
+                    }
+                    HKEY key = nullptr;
+                    const std::wstring fullPath = baseSubKey + L"\\" + subPath;
+                    if (::RegCreateKeyExW(HKEY_LOCAL_MACHINE, fullPath.c_str(), 0,
+                                          nullptr, REG_OPTION_NON_VOLATILE,
+                                          KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                          nullptr, &key, nullptr) == ERROR_SUCCESS) {
+                        const BOOL badType = (type != REG_SZ && type != REG_EXPAND_SZ &&
+                                              type != REG_BINARY && type != REG_DWORD &&
+                                              type != REG_QWORD);
+                        if (!badType &&
+                            ::RegSetValueExW(key, valueName.c_str(), 0, type,
+                                             dbytes.data() + dpos, dataLen) == ERROR_SUCCESS) {
+                            written++;
+                        } else {
+                            ddFailed++;
+                        }
+                        ::RegCloseKey(key);
+                    } else {
+                        ddFailed++;
+                    }
+                    dpos += dataLen;
+                }
+                printf("driverdata-written=%d driverdata-failed=%d\n", written, ddFailed);
             }
         }
     }
