@@ -31,7 +31,7 @@ using System.Runtime.InteropServices;
 public class FormDeleter {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct PRINTER_DEFAULTS {
-        public string pDatatype;
+        public IntPtr pDatatype;   // IntPtr, not string: string marshaling here sent a garbage pointer and failed with 1804
         public IntPtr pDevMode;
         public int DesiredAccess;
     }
@@ -49,9 +49,9 @@ $junkForms = @(
 __NAMES__
 )
 
-$PRINTER_ALL_ACCESS = 0xF000CC
+$PRINTER_ALL_ACCESS = 0xF000C
 $defaults = New-Object FormDeleter+PRINTER_DEFAULTS
-$defaults.pDatatype = $null
+$defaults.pDatatype = [IntPtr]::Zero
 $defaults.pDevMode = [IntPtr]::Zero
 $defaults.DesiredAccess = $PRINTER_ALL_ACCESS
 
