@@ -2381,12 +2381,101 @@ static void CollectUserCreatedForms(const std::wstring& keyPath,
     ::RegCloseKey(key);
 }
 
-// Serialize ONLY the server's manually created paper forms (for example
-// "test", created via 打印服务器属性 -> 创建新表单). Driver-installed and built-in
-// paper sizes are never exported. Wire format: uint32 count; per form:
-// uint32 name char count, UTF-16 name bytes, then Size.cx, Size.cy,
-// ImageableArea left/top/right/bottom as int32 values in 0.001mm units
-// (FORM_INFO_1 layout verbatim).
+// Optional explicit allowlist of the paper forms that should be distributed
+// to clients. Heuristics (FORM_BUILTIN flag, forms-registry reference
+// counter) cannot reliably tell the forms a human created apart from the
+// ones printer drivers register silently at install time, so the definitive
+// source is a hand-edited file "distributed_forms.txt" next to the EXE:
+//
+//   ; comments start with ';' or '#'
+//   [Epson LQ-730KII]
+//   test
+//   90x140mm
+//
+// Section headers name a printer queue (case-insensitive); entries listed
+// before any section header apply to every queue. When the file exists the
+// allowlist is authoritative — only listed forms are exported. When the file
+// is missing or empty the exporter falls back to the registry reference
+// counter heuristic (referenceCount == 0).
+static std::map<std::wstring, std::vector<std::wstring>> LoadFormsAllowlist(bool* fileExists) {
+    std::map<std::wstring, std::vector<std::wstring>> result;
+    if (fileExists) {
+        *fileExists = false;
+    }
+    const std::wstring path = JoinPath(GetModuleDirectory(), L"distributed_forms.txt");
+    HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return result;
+    }
+    if (fileExists) {
+        *fileExists = true;
+    }
+    std::vector<unsigned char> data;
+    DWORD bytesRead = 0;
+    unsigned char chunk[4096];
+    for (;;) {
+        if (!::ReadFile(file, chunk, sizeof(chunk), &bytesRead, nullptr) || bytesRead == 0) {
+            break;
+        }
+        data.insert(data.end(), chunk, chunk + bytesRead);
+    }
+    ::CloseHandle(file);
+
+    std::wstring text;
+    if (data.size() >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
+        // UTF-16 LE with BOM.
+        text.assign(reinterpret_cast<const wchar_t*>(data.data() + 2), (data.size() - 2) / sizeof(wchar_t));
+    } else {
+        // UTF-8 with or without BOM.
+        std::size_t offset = (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
+        const char* begin = reinterpret_cast<const char*>(data.data() + offset);
+        int len = ::MultiByteToWideChar(CP_UTF8, 0, begin,
+                                        static_cast<int>(data.size() - offset), nullptr, 0);
+        if (len > 0) {
+            text.resize(static_cast<std::size_t>(len));
+            ::MultiByteToWideChar(CP_UTF8, 0, begin,
+                                  static_cast<int>(data.size() - offset), &text[0], len);
+        }
+    }
+
+    auto trim = [](const std::wstring& input) {
+        std::size_t begin = input.find_first_not_of(L" \t\r\n\uFEFF");
+        if (begin == std::wstring::npos) {
+            return std::wstring();
+        }
+        std::size_t end = input.find_last_not_of(L" \t\r\n");
+        return input.substr(begin, end - begin + 1);
+    };
+
+    std::wstring section = L"*";
+    std::size_t position = 0;
+    while (position <= text.size()) {
+        std::size_t lineEnd = text.find(L'\n', position);
+        std::wstring line = trim(text.substr(position,
+            lineEnd == std::wstring::npos ? std::wstring::npos : lineEnd - position));
+        if (lineEnd == std::wstring::npos) {
+            break;
+        }
+        position = lineEnd + 1;
+        if (line.empty() || line[0] == L';' || line[0] == L'#') {
+            continue;
+        }
+        if (line.front() == L'[' && line.back() == L']') {
+            section = trim(line.substr(1, line.size() - 2));
+            std::transform(section.begin(), section.end(), section.begin(), ::towlower);
+            continue;
+        }
+        result[section].push_back(line);
+    }
+    return result;
+}
+
+// Serialize ONLY the paper forms that should be distributed to clients (see
+// LoadFormsAllowlist). Driver-installed and built-in paper sizes are never
+// exported. Wire format: uint32 count; per form: uint32 name char count,
+// UTF-16 name bytes, then Size.cx, Size.cy, ImageableArea left/top/right/
+// bottom as int32 values in 0.001mm units (FORM_INFO_1 layout verbatim).
 std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
     std::vector<unsigned char> blob;
     if (printerName.empty()) {
@@ -2396,9 +2485,36 @@ std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
     CollectUserCreatedForms(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Forms", userFormsInDb);
     CollectUserCreatedForms(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\" + printerName + L"\\Forms",
                             userFormsInDb);
-    auto isUserCreatedForm = [&userFormsInDb](const wchar_t* name) {
+    bool allowlistFileExists = false;
+    const std::map<std::wstring, std::vector<std::wstring>> allowlist =
+        LoadFormsAllowlist(&allowlistFileExists);
+    const bool strictAllowlist = allowlistFileExists && !allowlist.empty();
+    std::map<std::wstring, int> allowedNames;
+    if (strictAllowlist) {
+        std::wstring lowerQueue(printerName);
+        std::transform(lowerQueue.begin(), lowerQueue.end(), lowerQueue.begin(), ::towlower);
+        auto appendNames = [&allowedNames](const std::vector<std::wstring>& names) {
+            for (const std::wstring& name : names) {
+                std::wstring lower(name);
+                std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+                allowedNames[lower] = 1;
+            }
+        };
+        const auto globalIt = allowlist.find(L"*");
+        if (globalIt != allowlist.end()) {
+            appendNames(globalIt->second);
+        }
+        const auto queueIt = allowlist.find(lowerQueue);
+        if (queueIt != allowlist.end()) {
+            appendNames(queueIt->second);
+        }
+    }
+    auto shouldExportForm = [&](const wchar_t* name) {
         std::wstring lower(name);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+        if (strictAllowlist) {
+            return allowedNames.count(lower) > 0;
+        }
         const auto it = userFormsInDb.find(lower);
         return it != userFormsInDb.end() && it->second == 0;
     };
@@ -2418,7 +2534,7 @@ std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
             std::vector<const FORM_INFO_1W*> userForms;
             for (DWORD i = 0; i < returned; ++i) {
                 if (forms[i].pName && forms[i].pName[0] != L'\0' &&
-                    isUserCreatedForm(forms[i].pName)) {
+                    shouldExportForm(forms[i].pName)) {
                     userForms.push_back(&forms[i]);
                 }
             }
