@@ -17,8 +17,10 @@
 // queue on Windows 7, which this build still supports. The warning is
 // therefore suppressed around the function that uses the API.
 #include <xpsprint.h>
+#include <algorithm>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <new>
 #include <stdexcept>
 
@@ -2337,17 +2339,69 @@ std::vector<unsigned char> ExportQueueDevmode(const std::wstring& printerName) {
     return blob;
 }
 
-// Serialize the server's user-defined paper forms (created for example via
-// the Epson ESC/P2 driver's custom-paper tab, which stores them in the
-// machine-global printing-forms database rather than inside the queue
-// DEVMODE). Wire format: uint32 count; per form: uint32 name char count,
-// UTF-16 name bytes, then Size.cx, Size.cy, ImageableArea left/top/right/
-// bottom as int32 values in 0.001mm units (FORM_INFO_1 layout verbatim).
+// Manually created paper forms live as REG_BINARY values in the spooler's
+// registry forms database (32-byte FORM_INFO_1-style blobs: Size.cx, Size.cy,
+// ImageableArea left/top/right/bottom, form id, then a reference counter at
+// offset 28). Built-in paper sizes (A4, Letter, ...) are hard-wired in the
+// spooler and never appear there. Forms installed by driver packages are
+// referenced by their driver, so their reference counter is >= 1, while forms
+// a human created via 打印服务器属性 -> 创建新表单 have 0. Filtering on that
+// counter keeps driver-bundled forms (KANBAN, 自定义1-20, envelopes...) out of
+// the client packages — only the ones users actually made are shipped.
+static void CollectUserCreatedForms(const std::wstring& keyPath,
+                                    std::map<std::wstring, DWORD>& forms) {
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, keyPath.c_str(), 0,
+                        KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD maxValueLen = 0;
+    DWORD maxDataLen = 0;
+    DWORD valueCount = 0;
+    if (::RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                           &valueCount, &maxValueLen, &maxDataLen, nullptr, nullptr) == ERROR_SUCCESS &&
+        valueCount > 0 && maxValueLen > 0) {
+        std::vector<wchar_t> nameBuffer(static_cast<std::size_t>(maxValueLen) + 1, L'\0');
+        std::vector<unsigned char> dataBuffer(maxDataLen > 0 ? maxDataLen : 1, 0);
+        for (DWORD i = 0; i < valueCount; ++i) {
+            DWORD nameLen = static_cast<DWORD>(nameBuffer.size());
+            DWORD dataLen = static_cast<DWORD>(dataBuffer.size());
+            DWORD type = 0;
+            if (::RegEnumValueW(key, i, nameBuffer.data(), &nameLen, nullptr, &type,
+                                dataBuffer.data(), &dataLen) == ERROR_SUCCESS &&
+                nameLen > 0 && type == REG_BINARY && dataLen >= 32) {
+                DWORD referenceCount = 0;
+                std::memcpy(&referenceCount, dataBuffer.data() + 28, sizeof(referenceCount));
+                std::wstring name(nameBuffer.data(), nameLen);
+                std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+                forms.emplace(std::move(name), referenceCount);
+            }
+        }
+    }
+    ::RegCloseKey(key);
+}
+
+// Serialize ONLY the server's manually created paper forms (for example
+// "test", created via 打印服务器属性 -> 创建新表单). Driver-installed and built-in
+// paper sizes are never exported. Wire format: uint32 count; per form:
+// uint32 name char count, UTF-16 name bytes, then Size.cx, Size.cy,
+// ImageableArea left/top/right/bottom as int32 values in 0.001mm units
+// (FORM_INFO_1 layout verbatim).
 std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
     std::vector<unsigned char> blob;
     if (printerName.empty()) {
         return blob;
     }
+    std::map<std::wstring, DWORD> userFormsInDb;
+    CollectUserCreatedForms(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Forms", userFormsInDb);
+    CollectUserCreatedForms(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\" + printerName + L"\\Forms",
+                            userFormsInDb);
+    auto isUserCreatedForm = [&userFormsInDb](const wchar_t* name) {
+        std::wstring lower(name);
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+        const auto it = userFormsInDb.find(lower);
+        return it != userFormsInDb.end() && it->second == 0;
+    };
     PRINTER_DEFAULTSW defaults = {};
     defaults.DesiredAccess = PRINTER_ACCESS_USE;
     HANDLE printerHandle = nullptr;
@@ -2363,7 +2417,8 @@ std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
             const FORM_INFO_1W* forms = reinterpret_cast<const FORM_INFO_1W*>(buffer.data());
             std::vector<const FORM_INFO_1W*> userForms;
             for (DWORD i = 0; i < returned; ++i) {
-                if ((forms[i].Flags & FORM_BUILTIN) == 0 && forms[i].pName && forms[i].pName[0] != L'\0') {
+                if (forms[i].pName && forms[i].pName[0] != L'\0' &&
+                    isUserCreatedForm(forms[i].pName)) {
                     userForms.push_back(&forms[i]);
                 }
             }
@@ -2595,13 +2650,24 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
             }
             upToDate = (cached == devmodeBlob);
         }
-        if (upToDate && !formsBlob.empty()) {
-            std::ifstream in(formsCachePath, std::ios::binary);
-            std::vector<unsigned char> cached;
-            if (in) {
-                cached.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (upToDate) {
+            // The forms payload must match even when empty (queue has no
+            // custom forms) — otherwise a stale package keeps shipping the
+            // previously exported forms forever.
+            std::ifstream in(formsCachePath, std::ios::binary | std::ios::ate);
+            const std::streamoff cachedSize = in ? in.tellg() : std::streamoff(-1);
+            const bool formsMatch = (formsBlob.empty() && cachedSize <= 0) ||
+                                    (!formsBlob.empty() && cachedSize ==
+                                        static_cast<std::streamoff>(formsBlob.size()));
+            if (formsMatch && !formsBlob.empty()) {
+                std::ifstream contents(formsCachePath, std::ios::binary);
+                std::vector<unsigned char> cached;
+                cached.assign(std::istreambuf_iterator<char>(contents),
+                              std::istreambuf_iterator<char>());
+                upToDate = (cached == formsBlob);
+            } else {
+                upToDate = formsMatch;
             }
-            upToDate = (cached == formsBlob);
         }
         if (upToDate) {
             return true;
