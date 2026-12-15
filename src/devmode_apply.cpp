@@ -15,6 +15,12 @@
 //
 // Usage: PrtEasyServer-DevmodeApply.exe <printerName> <printer_devmode.bin>
 //        [printer_forms.bin] [printer_driverdata.bin]
+// Forms sync semantics: forms in the payload are added; user-created forms
+// already on this machine that are NOT in the payload are deleted, so the
+// client ends up matching the server. Built-in paper sizes and driver-
+// referenced forms (forms-registry refcount != 0) are never deleted, and a
+// payload with zero forms disables deletion entirely (packages for queues
+// that distribute no forms must not wipe other queues' forms).
 // Exit codes: 0 applied, else failed (diagnostic line on stdout).
 
 #define WIN32_LEAN_AND_MEAN
@@ -23,6 +29,7 @@
 #include <shellapi.h>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <string>
 #include <vector>
 
@@ -83,6 +90,8 @@ int main() {
     int added = 0;
     int existed = 0;
     int formsFailed = 0;
+    int deletedForms = 0;
+    int deleteFailed = 0;
     if (argcW >= 4) {
         FILE* ff = _wfopen(argv[3], L"rb");
         if (!ff) {
@@ -98,6 +107,13 @@ int main() {
                 DWORD count = 0;
                 memcpy(&count, &fbytes[pos], sizeof(count));
                 pos += sizeof(count);
+                auto toLower = [](std::wstring s) {
+                    for (wchar_t& ch : s) {
+                        ch = static_cast<wchar_t>(::towlower(ch));
+                    }
+                    return s;
+                };
+                std::vector<std::wstring> keepForms;
                 for (DWORD i = 0; i < count && pos + 4 <= fbytes.size(); ++i) {
                     DWORD nameChars = 0;
                     memcpy(&nameChars, &fbytes[pos], sizeof(nameChars));
@@ -112,6 +128,7 @@ int main() {
                         continue;
                     }
                     memcpy(nameBuf, &fbytes[pos], nameChars * sizeof(wchar_t));
+                    keepForms.push_back(toLower(nameBuf));
                     pos += nameChars * sizeof(wchar_t);
                     FORM_INFO_1W form;
                     ZeroMemory(&form, sizeof(form));
@@ -136,7 +153,76 @@ int main() {
                         }
                     }
                 }
-                printf("forms-added=%d forms-exist=%d forms-failed=%d\n", added, existed, formsFailed);
+
+                // Sync deletion: remove user-created forms this machine still
+                // has but the server package no longer distributes, so the
+                // client matches the server. Guards:
+                //  - only when the payload actually carries forms (count > 0);
+                //  - FORM_BUILTIN forms are never touched;
+                //  - forms referenced by a driver (forms-registry refcount
+                //    dword at offset 28 != 0) are never touched;
+                //  - forms absent from the local registry (unknown
+                //    provenance) are left alone.
+                if (count > 0) {
+                    const wchar_t* kFormsKeyPath =
+                        L"SYSTEM\\CurrentControlSet\\Control\\Print\\Forms";
+                    DWORD enumNeeded = 0;
+                    DWORD enumReturned = 0;
+                    EnumFormsW(hPrinter, 1, NULL, 0, &enumNeeded, &enumReturned);
+                    if (enumNeeded > 0) {
+                        std::vector<unsigned char> enumBuf(
+                            static_cast<size_t>(enumNeeded) + 128, 0);
+                        if (EnumFormsW(hPrinter, 1, enumBuf.data(),
+                                       static_cast<DWORD>(enumBuf.size()),
+                                       &enumNeeded, &enumReturned)) {
+                            const FORM_INFO_1W* forms =
+                                reinterpret_cast<const FORM_INFO_1W*>(enumBuf.data());
+                            for (DWORD i = 0; i < enumReturned; ++i) {
+                                if (!forms[i].pName || !forms[i].pName[0]) {
+                                    continue;
+                                }
+                                if (forms[i].Flags & FORM_BUILTIN) {
+                                    continue;
+                                }
+                                const std::wstring lowerName = toLower(forms[i].pName);
+                                bool kept = false;
+                                for (const std::wstring& keep : keepForms) {
+                                    if (keep == lowerName) {
+                                        kept = true;
+                                        break;
+                                    }
+                                }
+                                if (kept) {
+                                    continue;
+                                }
+                                unsigned char refBlob[96] = {0};
+                                DWORD refSize = sizeof(refBlob);
+                                DWORD refType = 0;
+                                if (::RegGetValueW(HKEY_LOCAL_MACHINE, kFormsKeyPath,
+                                                   forms[i].pName, RRF_RT_REG_BINARY,
+                                                   &refType, refBlob, &refSize) != ERROR_SUCCESS ||
+                                    refSize < 32) {
+                                    continue;
+                                }
+                                LONG refCount = 0;
+                                memcpy(&refCount, refBlob + 28, sizeof(refCount));
+                                if (refCount != 0) {
+                                    continue;
+                                }
+                                if (DeleteFormW(hPrinter, forms[i].pName)) {
+                                    deletedForms++;
+                                } else {
+                                    deleteFailed++;
+                                    printf("forms-delete-failed err=%lu name=%ls\n",
+                                           GetLastError(), forms[i].pName);
+                                }
+                            }
+                        }
+                    }
+                }
+                printf("forms-added=%d forms-exist=%d forms-failed=%d "
+                       "forms-deleted=%d forms-delete-failed=%d\n",
+                       added, existed, formsFailed, deletedForms, deleteFailed);
             } else {
                 fclose(ff);
                 printf("forms-read-failed\n");
