@@ -230,6 +230,8 @@ std::wstring LocalizeRuntimeLogLine(const std::wstring& message, bool traditiona
                             L"\u7528\u6236\u7aef\u5df2\u9023\u7dda\uff1a$1 -> $2:$3", &translated) ||
         RewriteLogWithRegex(body, LR"(^Connection closed with no data from (.+)\.$)",
                             L"\u4f86\u81ea $1 \u7684\u9023\u7dda\u672a\u50b3\u9001\u8cc7\u6599\u5c31\u5df2\u95dc\u9589\u3002", &translated) ||
+        RewriteLogWithRegex(body, LR"(^Idle connection from (.+) closed without print data \(port probe or status check - normal\)\.$)",
+                            L"\u4f86\u81ea $1 \u7684\u9023\u7dda\u672a\u50b3\u9001\u5217\u5370\u8cc7\u6599\u5373\u95dc\u9589\uff08\u9023\u63a5\u57e0\u5075\u6e2c\u6216\u72c0\u614b\u6aa2\u67e5\uff0c\u5c6c\u6b63\u5e38\u73fe\u8c61\uff09\u3002", &translated) ||
         RewriteLogWithRegex(body, LR"(^Received ([0-9]+) bytes \((.+)\) for printer (.+)\.$)",
                             L"\u5df2\u63a5\u6536 $1 \u4f4d\u5143\u7d44\uff08$2\uff09\uff0c\u76ee\u6a19\u5370\u8868\u6a5f\uff1a$3\u3002", &translated)) {
         return prefix + translated;

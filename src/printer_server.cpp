@@ -1833,8 +1833,12 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
     }
 
     if (data.empty()) {
-        Log(FormatString(UiText(L"Connection closed with no data from %s.",
-                                L"\u4f86\u81ea %s \u7684\u9023\u7dda\u672a\u50b3\u9001\u8cc7\u6599\u5c31\u5df2\u95dc\u9589\u3002").c_str(),
+        // Typical source: the client installer's reachability probe or the
+        // port monitor's status check — connect, then close without sending
+        // any print data. Perfectly normal, so say so instead of sounding
+        // like an error.
+        Log(FormatString(UiText(L"Idle connection from %s closed without print data (port probe or status check - normal).",
+                                L"\u4f86\u81ea %s \u7684\u9023\u7dda\u672a\u50b3\u9001\u5217\u5370\u8cc7\u6599\u5373\u95dc\u9589\uff08\u9023\u63a5\u57e0\u5075\u6e2c\u6216\u72c0\u614b\u6aa2\u67e5\uff0c\u5c6c\u6b63\u5e38\u73fe\u8c61\uff09\u3002").c_str(),
                          clientLabel.c_str()));
         return;
     }
@@ -3681,6 +3685,22 @@ if ($printerInstalled) {
     batch << L"set \"SCRIPT_DIR=%~dp0\"\r\n";
     batch << L"set \"SELF=%~f0\"\r\n";
     batch << L"set \"PS1OUT=%TEMP%\\PrtEasyServer_Setup_%RANDOM%_%RANDOM%.ps1\"\r\n\r\n";
+    // Self-elevation: printer/port installation requires administrator
+    // rights. When launched by double-click without them, re-launch this
+    // same script through the UAC prompt so users no longer need to
+    // right-click "Run as administrator". The elevated copy restarts the
+    // script from the top; SCRIPT_DIR is re-derived from %~dp0 there, so
+    // the download folder still resolves correctly.
+    batch << L"net session >nul 2>&1\r\n";
+    batch << L"if not \"%errorlevel%\"==\"0\" (\r\n";
+    batch << L"    echo " << localizer.Get(L"installer_request_admin") << L"\r\n";
+    batch << L"    powershell.exe -NoProfile -Command \"Start-Process -FilePath '%SELF%' -Verb RunAs\"\r\n";
+    batch << L"    if errorlevel 1 (\r\n";
+    batch << L"        echo " << localizer.Get(L"installer_elevation_cancelled") << L"\r\n";
+    batch << L"        pause\r\n";
+    batch << L"    )\r\n";
+    batch << L"    exit /b 0\r\n";
+    batch << L")\r\n\r\n";
     batch << L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$prefix = '#PS1# '; $lines = [System.IO.File]::ReadAllLines($env:SELF, [System.Text.Encoding]::UTF8); $ps = foreach ($line in $lines) { if ($line.StartsWith($prefix)) { $line.Substring($prefix.Length) } }; $utf8Bom = New-Object System.Text.UTF8Encoding -ArgumentList $true; [System.IO.File]::WriteAllLines($env:PS1OUT, [string[]]$ps, $utf8Bom)\"\r\n";
     batch << L"if errorlevel 1 (\r\n";
     batch << L"    echo " << localizer.Get(L"installer_extract_script_failed") << L"\r\n";
