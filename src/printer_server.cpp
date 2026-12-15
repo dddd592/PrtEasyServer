@@ -3680,6 +3680,11 @@ if ($printerInstalled) {
 
     std::wostringstream batch;
     batch << L"@echo off\r\n";
+    // The batch file is written in UTF-8 (the embedded PowerShell payload
+    // requires it), but cmd.exe decodes batch files with the OEM codepage
+    // (GBK on Chinese systems) — every Chinese echo would print as mojibake.
+    // Switch the console to UTF-8 before any localized echo runs.
+    batch << L"chcp 65001 >nul\r\n";
     batch << L"rem " << kAppDisplayName << L" readable installer\r\n";
     batch << L"setlocal\r\n\r\n";
     batch << L"set \"SCRIPT_DIR=%~dp0\"\r\n";
