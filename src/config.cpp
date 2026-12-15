@@ -58,6 +58,22 @@ std::wstring PrintModeDisplayName(const std::wstring& mode) {
     return L"RAW";
 }
 
+std::wstring NormalizeAddrMode(const std::wstring& mode) {
+    const std::wstring normalized = ToLowerCopy(Trim(mode));
+    if (normalized == L"ip") return L"ip";
+    if (normalized == L"name") return L"name";
+    // Empty, missing or unrecognised values fall back to AUTO: probe the
+    // server name first, then the address (the historical behaviour).
+    return L"auto";
+}
+
+std::wstring AddrModeDisplayName(const std::wstring& mode) {
+    const std::wstring normalized = NormalizeAddrMode(mode);
+    if (normalized == L"ip") return L"IP";
+    if (normalized == L"name") return L"NAME";
+    return L"AUTO";
+}
+
 int ConfigStore::ParseIntValue(const std::wstring& json, const std::wstring& key, int defaultValue) {
     const std::wregex pattern(L"\"" + EscapeRegex(key) + L"\"\\s*:\\s*(-?\\d+)", std::regex::icase);
     std::wsmatch match;
@@ -126,7 +142,7 @@ AppConfig ConfigStore::Load() const {
 
     std::vector<PrinterConfigEntry> printers;
     const std::wregex printerPattern(
-        LR"PRINTER(\{[^{}]*"printer_name"\s*:\s*"((?:\\.|[^"])*)"\s*,\s*"port"\s*:\s*(\d+)(?:\s*,\s*"mode"\s*:\s*"([^"]*)")?[^{}]*\})PRINTER",
+        LR"PRINTER(\{[^{}]*"printer_name"\s*:\s*"((?:\\.|[^"])*)"\s*,\s*"port"\s*:\s*(\d+)(?:\s*,\s*"mode"\s*:\s*"([^"]*)")?(?:\s*,\s*"addr"\s*:\s*"([^"]*)")?[^{}]*\})PRINTER",
         std::regex::icase);
     auto begin = std::wsregex_iterator(json.begin(), json.end(), printerPattern);
     auto end = std::wsregex_iterator();
@@ -140,6 +156,7 @@ AppConfig ConfigStore::Load() const {
             entry.port = 9100;
         }
         entry.mode = NormalizePrintMode(it->size() > 3 ? (*it)[3].str() : std::wstring());
+        entry.addrMode = NormalizeAddrMode((*it)[4].matched ? (*it)[4].str() : std::wstring());
         printers.push_back(entry);
     }
 
@@ -168,7 +185,8 @@ bool ConfigStore::Save(const AppConfig& config) const {
         output << L"    {\n";
         output << L"      \"printer_name\": \"" << JsonEscape(entry.printerName) << L"\",\n";
         output << L"      \"port\": " << entry.port << L",\n";
-        output << L"      \"mode\": \"" << NormalizePrintMode(entry.mode) << L"\"\n";
+        output << L"      \"mode\": \"" << NormalizePrintMode(entry.mode) << L"\",\n";
+        output << L"      \"addr\": \"" << NormalizeAddrMode(entry.addrMode) << L"\"\n";
         output << L"    }";
         if (i + 1 < config.printers.size()) {
             output << L",";

@@ -24,6 +24,7 @@ struct WebPrinterEntry {
     std::wstring hostIp;
     std::wstring tcpPortName;
     int port = 9100;
+    std::wstring addrMode = L"auto"; // "auto", "ip" or "name": how the client port targets the server
     std::wstring driverArchiveName;
     std::wstring driverArchivePath;
     bool captClass = false;       // CAPT-class vendor driver: clients must use an inbox class driver

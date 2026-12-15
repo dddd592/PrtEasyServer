@@ -938,6 +938,7 @@ std::vector<WebPrinterEntry> PrinterServer::BuildWebEntries() const {
         entry.hostName = hostName;
         entry.hostIp = hostIp;
         entry.port = printer.port;
+        entry.addrMode = NormalizeAddrMode(printer.addrMode);
         entry.tcpPortName = MakeTcpPortName(hostName, printer.port);
         entry.driverArchiveName = SanitizeFileName(entry.driverName) + L".zip";
         entry.driverArchivePath = JoinPath(GetDriverArchiveDirectory(), entry.driverArchiveName);
@@ -3247,11 +3248,13 @@ function Get-PrintingAdminScript($scriptName) {
     }
     return $null
 }
-# Prefer the server computer name so the connection survives DHCP address
-# changes on the server. The server listens on both IPv4 and IPv6, so whichever
-# address the port monitor resolves the name to can connect. If the name is
-# unreachable from this client (DNS/mDNS miss, name change), fall back to the
-# numeric IPv4 address captured when the installer was generated.
+# How the printer port targets the server. AUTO (default): probe the server
+# computer name first so the connection survives DHCP address changes on the
+# server (the server listens on both IPv4 and IPv6, so whichever address the
+# port monitor resolves the name to can connect); if the name is unreachable
+# from this client (DNS/mDNS miss, name change), fall back to the numeric
+# IPv4 address captured when the installer was generated. 'ip' uses the
+# address directly; 'name' uses the computer name directly.
 function Test-ServerReachable($candidateHost, $candidatePort) {
     $client = $null
     try {
@@ -3264,10 +3267,15 @@ function Test-ServerReachable($candidateHost, $candidatePort) {
         if ($client) { $client.Close() }
     }
 }
+$addrMode = '__ADDR_MODE__'
 $targetHost = $hostName
-if (-not (Test-ServerReachable $targetHost $portNumber)) {
-    if (Test-ServerReachable $hostIp $portNumber) {
-        $targetHost = $hostIp
+if ($addrMode -eq 'ip') {
+    $targetHost = $hostIp
+} elseif ($addrMode -ne 'name') {
+    if (-not (Test-ServerReachable $targetHost $portNumber)) {
+        if (Test-ServerReachable $hostIp $portNumber) {
+            $targetHost = $hostIp
+        }
     }
 }
 function Get-InstalledPrinterPort($targetPortName) {
@@ -3763,6 +3771,7 @@ if ($printerInstalled) {
     psScript = ReplaceAll(psScript, L"__PORT_NAME__", ReplaceAll(entry.tcpPortName, L"'", L"''"));
     psScript = ReplaceAll(psScript, L"__HOST_NAME__", ReplaceAll(entry.hostName, L"'", L"''"));
     psScript = ReplaceAll(psScript, L"__HOST_IP__", ReplaceAll(entry.hostIp, L"'", L"''"));
+    psScript = ReplaceAll(psScript, L"__ADDR_MODE__", NormalizeAddrMode(entry.addrMode));
     psScript = ReplaceAll(psScript, L"__PORT_NUMBER__", std::to_wstring(entry.port));
     psScript = ReplaceAll(psScript, L"__DRIVER_ARCHIVE_NAME__", ReplaceAll(entry.driverArchiveName, L"'", L"''"));
     psScript = ReplaceAll(psScript, L"__DRIVER_INF_NAME__", ReplaceAll(infName, L"'", L"''"));

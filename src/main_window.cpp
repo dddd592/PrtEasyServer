@@ -425,6 +425,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             LayoutControls(rc.right - rc.left, rc.bottom - rc.top);
             RefreshComboBoxChrome(printerCombo_);
             RefreshComboBoxChrome(modeCombo_);
+            RefreshComboBoxChrome(addrCombo_);
             RefreshComboBoxChrome(languageCombo_);
             return 0;
         }
@@ -437,6 +438,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             LoadConfigIntoUi();
             RefreshComboBoxChrome(printerCombo_);
             RefreshComboBoxChrome(modeCombo_);
+            RefreshComboBoxChrome(addrCombo_);
             RefreshComboBoxChrome(languageCombo_);
             ::InvalidateRect(serverPage_, nullptr, TRUE);
             ::UpdateWindow(serverPage_);
@@ -645,6 +647,17 @@ void MainWindow::CreateServerPageControls() {
     ::SendMessageW(modeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"RENDER"));
     ::SendMessageW(modeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"AUTO"));
     ::SendMessageW(modeCombo_, CB_SETCURSEL, 3, 0); // AUTO is the default print mode
+    addrLabel_ = CreateLabel(serverPage_, L"");
+    addrCombo_ = ::CreateWindowExW(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_NOINTEGRALHEIGHT,
+                                   0, 0, 10, 10, serverPage_, reinterpret_cast<HMENU>(IdAddrCombo), instance_, nullptr);
+    // Item order is fixed and maps by index: 0 = IP address, 1 = computer
+    // name, 2 = auto (default). Localized labels are filled in by
+    // ApplyTranslations; the selection index is the source of truth.
+    ::SendMessageW(addrCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"IP"));
+    ::SendMessageW(addrCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"NAME"));
+    ::SendMessageW(addrCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"AUTO"));
+    ::SendMessageW(addrCombo_, CB_SETCURSEL, 2, 0); // AUTO is the default address mode
     addUpdateButton_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                          0, 0, 10, 10, serverPage_, reinterpret_cast<HMENU>(IdAddUpdateButton), instance_, nullptr);
     modifyButton_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
@@ -661,15 +674,18 @@ void MainWindow::CreateServerPageControls() {
     ListView_SetExtendedListViewStyle(printerList_, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-    col.cx = 380;
+    col.cx = 330;
     col.pszText = const_cast<LPWSTR>(L"Printer");
     ListView_InsertColumn(printerList_, 0, &col);
-    col.cx = 85;
+    col.cx = 70;
     col.pszText = const_cast<LPWSTR>(L"Port");
     ListView_InsertColumn(printerList_, 1, &col);
-    col.cx = 95;
+    col.cx = 80;
     col.pszText = const_cast<LPWSTR>(L"Mode");
     ListView_InsertColumn(printerList_, 2, &col);
+    col.cx = 105;
+    col.pszText = const_cast<LPWSTR>(L"Connect");
+    ListView_InsertColumn(printerList_, 3, &col);
 
     webPortLabel_ = CreateLabel(serverPage_, L"");
     webPortEdit_ = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"80", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -705,7 +721,7 @@ void MainWindow::CreateServerPageControls() {
     }
 
     for (HWND control : {configFrame_, configHintStatic_, printerLabel_, printerCombo_, portLabel_, portEdit_, addUpdateButton_, modifyButton_, removeButton_,
-                         modeLabel_, modeCombo_, refreshPrintersButton_, saveButton_, printerList_, webPortLabel_, webPortEdit_, webPortHintStatic_,
+                         modeLabel_, modeCombo_, addrLabel_, addrCombo_, refreshPrintersButton_, saveButton_, printerList_, webPortLabel_, webPortEdit_, webPortHintStatic_,
                          serverControlFrame_, statusDetailsStatic_, startButton_, stopButton_, openWebButton_, startupFrame_,
                          addStartupButton_, removeStartupButton_, logFrame_, logEdit_}) {
         ApplyFont(control);
@@ -799,13 +815,15 @@ void MainWindow::LayoutServerPage(int width, int height) {
     ::MoveWindow(configFrame_, 0, 0, leftWidth, topHeight, TRUE);
     ::MoveWindow(configHintStatic_, margin, 28, leftWidth - margin * 2, 34, TRUE);
     ::MoveWindow(printerLabel_, margin, 72, 150, 20, TRUE);
-    ::MoveWindow(printerCombo_, margin, 96, 270, 260, TRUE);
-    ::MoveWindow(portLabel_, margin + 280, 72, 75, 20, TRUE);
-    ::MoveWindow(portEdit_, margin + 280, 96, 75, 24, TRUE);
-    ::MoveWindow(modeLabel_, margin + 365, 72, 90, 20, TRUE);
-    ::MoveWindow(modeCombo_, margin + 365, 96, 100, 120, TRUE);
-    ::MoveWindow(addUpdateButton_, margin + 470, 94, 92, 28, TRUE);
-    ::MoveWindow(modifyButton_, margin + 568, 94, 82, 28, TRUE);
+    ::MoveWindow(printerCombo_, margin, 96, 230, 260, TRUE);
+    ::MoveWindow(portLabel_, margin + 240, 72, 60, 20, TRUE);
+    ::MoveWindow(portEdit_, margin + 240, 96, 55, 24, TRUE);
+    ::MoveWindow(modeLabel_, margin + 305, 72, 85, 20, TRUE);
+    ::MoveWindow(modeCombo_, margin + 305, 96, 85, 120, TRUE);
+    ::MoveWindow(addrLabel_, margin + 400, 72, 105, 20, TRUE);
+    ::MoveWindow(addrCombo_, margin + 400, 96, 105, 130, TRUE);
+    ::MoveWindow(addUpdateButton_, margin + 515, 94, 92, 28, TRUE);
+    ::MoveWindow(modifyButton_, margin + 613, 94, 82, 28, TRUE);
 
     ::MoveWindow(removeButton_, margin, 132, 90, 28, TRUE);
     ::MoveWindow(refreshPrintersButton_, margin + 100, 132, 150, 28, TRUE);
@@ -909,6 +927,18 @@ void MainWindow::ApplyTranslations() {
     const bool zhTw = localizer_.GetCurrentLanguage() == L"tw";
     ::SetWindowTextW(modeLabel_, zhCn ? L"打印模式" : (zhTw ? L"列印模式" : L"Print mode"));
     SetListViewColumnText(printerList_, 2, zhCn ? L"模式" : (zhTw ? L"模式" : L"Mode"));
+    ::SetWindowTextW(addrLabel_, zhCn ? L"连接方式" : (zhTw ? L"連接方式" : L"Connect via"));
+    SetListViewColumnText(printerList_, 3, zhCn ? L"连接方式" : (zhTw ? L"連接方式" : L"Connect"));
+    // Combo items are localized too; the selection index (0 = IP, 1 = name,
+    // 2 = auto) is preserved across the repopulation.
+    const LRESULT addrSel = addrCombo_ ? ::SendMessageW(addrCombo_, CB_GETCURSEL, 0, 0) : 2;
+    if (addrCombo_) {
+        ::SendMessageW(addrCombo_, CB_RESETCONTENT, 0, 0);
+        ::SendMessageW(addrCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zhCn ? L"IP地址连接" : (zhTw ? L"IP位址連線" : L"IP address")));
+        ::SendMessageW(addrCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zhCn ? L"计算机名称连接" : (zhTw ? L"電腦名稱連線" : L"Computer name")));
+        ::SendMessageW(addrCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zhCn ? L"自动" : (zhTw ? L"自動" : L"Auto")));
+        ::SendMessageW(addrCombo_, CB_SETCURSEL, addrSel == CB_ERR ? 2 : addrSel, 0);
+    }
 
     ::SetWindowTextW(appSettingsFrame_, localizer_.Get(L"frame_app_settings").c_str());
     ::SetWindowTextW(minimizeToTrayCheck_, localizer_.Get(L"setting_minimize_to_tray").c_str());
@@ -1022,6 +1052,7 @@ void MainWindow::LoadConfigIntoUi() {
     }
     RefreshComboBoxChrome(printerCombo_);
     RefreshComboBoxChrome(modeCombo_);
+    RefreshComboBoxChrome(addrCombo_);
     RefreshComboBoxChrome(languageCombo_);
 }
 
@@ -1083,6 +1114,8 @@ void MainWindow::UpdatePrinterListView(const std::vector<PrinterConfigEntry>& pr
         ListView_SetItemText(printerList_, rowIndex, 1, const_cast<LPWSTR>(portText.c_str()));
         const std::wstring modeText = PrintModeDisplayName(printer.mode);
         ListView_SetItemText(printerList_, rowIndex, 2, const_cast<LPWSTR>(modeText.c_str()));
+        const std::wstring addrText = AddrModeDisplayName(printer.addrMode);
+        ListView_SetItemText(printerList_, rowIndex, 3, const_cast<LPWSTR>(addrText.c_str()));
         ++rowIndex;
     }
 }
@@ -1099,6 +1132,8 @@ std::vector<PrinterConfigEntry> MainWindow::ReadPrinterListView() const {
         entry.port = ParsePortValue(buffer, 0);
         ListView_GetItemText(printerList_, i, 2, buffer, _countof(buffer));
         entry.mode = NormalizePrintMode(buffer);
+        ListView_GetItemText(printerList_, i, 3, buffer, _countof(buffer));
+        entry.addrMode = NormalizeAddrMode(buffer);
         if (!entry.printerName.empty() && entry.port > 0) {
             printers.push_back(entry);
         }
@@ -1126,6 +1161,10 @@ void MainWindow::LoadSelectedPrinterIntoEditor() {
     const std::wstring modeValue = NormalizePrintMode(buffer);
     const LRESULT modeIndex = (modeValue == L"xps") ? 1 : (modeValue == L"render" ? 2 : (modeValue == L"auto" ? 3 : 0));
     ::SendMessageW(modeCombo_, CB_SETCURSEL, modeIndex, 0);
+    ListView_GetItemText(printerList_, index, 3, buffer, _countof(buffer));
+    const std::wstring addrValue = NormalizeAddrMode(buffer);
+    const LRESULT addrIndex = (addrValue == L"ip") ? 0 : (addrValue == L"name" ? 1 : 2);
+    ::SendMessageW(addrCombo_, CB_SETCURSEL, addrIndex, 0);
 
     const LRESULT comboIndex = ::SendMessageW(printerCombo_, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(printerName.c_str()));
     if (comboIndex != CB_ERR) {
@@ -1144,6 +1183,7 @@ void MainWindow::ResetPrinterEditor() {
     }
     SetSuggestedNextPrinterPort();
     if (modeCombo_) ::SendMessageW(modeCombo_, CB_SETCURSEL, 3, 0); // AUTO is the default print mode
+    if (addrCombo_) ::SendMessageW(addrCombo_, CB_SETCURSEL, 2, 0); // AUTO is the default address mode
 }
 
 int MainWindow::SuggestNextPrinterPort() const {
@@ -1245,6 +1285,8 @@ void MainWindow::OnAddOrUpdatePrinter() {
     const int port = ParsePortValue(GetWindowTextString(portEdit_), 0);
     const LRESULT selectedMode = ::SendMessageW(modeCombo_, CB_GETCURSEL, 0, 0);
     const std::wstring mode = (selectedMode == 1) ? L"xps" : (selectedMode == 2 ? L"render" : (selectedMode == 3 ? L"auto" : L"raw"));
+    const LRESULT selectedAddr = ::SendMessageW(addrCombo_, CB_GETCURSEL, 0, 0);
+    const std::wstring addrMode = (selectedAddr == 0) ? L"ip" : (selectedAddr == 1 ? L"name" : L"auto");
     if (printerName.empty()) {
         ::MessageBoxW(hwnd_, localizer_.Get(L"message_select_printer").c_str(), localizer_.Get(L"app_title").c_str(), MB_ICONWARNING | MB_OK);
         return;
@@ -1264,6 +1306,8 @@ void MainWindow::OnAddOrUpdatePrinter() {
         ListView_SetItemText(printerList_, editingRow_, 1, const_cast<LPWSTR>(portText.c_str()));
         const std::wstring modeText = PrintModeDisplayName(mode);
         ListView_SetItemText(printerList_, editingRow_, 2, const_cast<LPWSTR>(modeText.c_str()));
+        const std::wstring addrText = AddrModeDisplayName(addrMode);
+        ListView_SetItemText(printerList_, editingRow_, 3, const_cast<LPWSTR>(addrText.c_str()));
         const std::wstring pattern = localizer_.Get(L"log_updated_printer");
         const std::wstring updateMessage = FormatString(pattern.c_str(), printerName.c_str(), port);
         // Skip consecutive duplicate "updated printer" entries (e.g. double-clicks or
@@ -1282,6 +1326,8 @@ void MainWindow::OnAddOrUpdatePrinter() {
         ListView_SetItemText(printerList_, row, 1, const_cast<LPWSTR>(portText.c_str()));
         const std::wstring modeText = PrintModeDisplayName(mode);
         ListView_SetItemText(printerList_, row, 2, const_cast<LPWSTR>(modeText.c_str()));
+        const std::wstring addrText = AddrModeDisplayName(addrMode);
+        ListView_SetItemText(printerList_, row, 3, const_cast<LPWSTR>(addrText.c_str()));
         const std::wstring pattern = localizer_.Get(L"log_added_printer");
         AppendLog(FormatString(pattern.c_str(), printerName.c_str(), port));
     }

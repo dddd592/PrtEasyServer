@@ -23,6 +23,7 @@ private:
         IdPrinterCombo,
         IdPortEdit,
         IdModeCombo,
+        IdAddrCombo,
         IdAddUpdateButton,
         IdModifyButton,
         IdRemoveButton,
@@ -138,6 +139,8 @@ private:
     HWND portLabel_ = nullptr;
     HWND modeCombo_ = nullptr;
     HWND modeLabel_ = nullptr;
+    HWND addrCombo_ = nullptr;
+    HWND addrLabel_ = nullptr;
     HWND addUpdateButton_ = nullptr;
     HWND modifyButton_ = nullptr;
     HWND removeButton_ = nullptr;
