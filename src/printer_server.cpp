@@ -4735,6 +4735,27 @@ std::string PrinterServer::RenderWebPage() const {
         html << "<p style=\"margin-top:12px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;\">"
              << "<label class=\"pick-all\"><input type=\"checkbox\" id=\"select-all\" checked><span>" << selectAllLabel << "</span></label>"
              << "<span class=\"batch-count\" id=\"batch-count\"></span></p>";
+        html << "</section>";
+    }
+    html << "<section class=\"grid\">" << cards.str() << "</section>";
+    if (!entries.empty()) {
+        html << "<section class=\"card\" style=\"margin-top:18px\">";
+        html << "<h2>" << apiHeading << "</h2>";
+        html << "<p>" << apiBody << "</p>";
+        html << "<p><strong>" << apiExampleLabel << "</strong></p>";
+        html << "<pre class=\"code\">" << apiExample << "</pre>";
+        html << "<p>" << apiList << "</p>";
+        html << "</section>";
+    }
+    html << "<section class=\"footer\">";
+    html << "<p>" << footerNote << "</p>";
+    html << "</section>";
+    if (!entries.empty()) {
+        // The wiring script must run AFTER the printer cards exist: an inline
+        // <script> executes the moment the parser reaches it, and any element
+        // below it would not be in the DOM yet (querySelectorAll would return
+        // an empty, permanently dead set). Emitting it at the end of <body>
+        // guarantees every checkbox/button above is already parsed.
         html << "<script>"
              << "(function(){"
              << "var boxes=document.querySelectorAll('input.pick-check');"
@@ -4756,21 +4777,8 @@ std::string PrinterServer::RenderWebPage() const {
              << "refresh();"
              << "})();"
              << "</script>";
-        html << "</section>";
     }
-    html << "<section class=\"grid\">" << cards.str() << "</section>";
-    if (!entries.empty()) {
-        html << "<section class=\"card\" style=\"margin-top:18px\">";
-        html << "<h2>" << apiHeading << "</h2>";
-        html << "<p>" << apiBody << "</p>";
-        html << "<p><strong>" << apiExampleLabel << "</strong></p>";
-        html << "<pre class=\"code\">" << apiExample << "</pre>";
-        html << "<p>" << apiList << "</p>";
-        html << "</section>";
-    }
-    html << "<section class=\"footer\">";
-    html << "<p>" << footerNote << "</p>";
-    html << "</section></main></body></html>";
+    html << "</main></body></html>";
     return html.str();
 }
 
