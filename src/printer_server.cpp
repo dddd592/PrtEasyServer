@@ -4749,6 +4749,7 @@ std::string PrinterServer::RenderWebPage() const {
              << "if(count)count.textContent=tpl.replace('{0}',n);"
              << "if(v===''){bat.classList.add('disabled');drv.classList.add('disabled');bat.removeAttribute('href');drv.removeAttribute('href');}"
              << "else{bat.href='/download/batch/'+v+'.bat';drv.href='/driver/batch/'+v+'.zip';bat.classList.remove('disabled');drv.classList.remove('disabled');}"
+             << "if(all){all.checked=(n===boxes.length);all.indeterminate=(n>0&&n<boxes.length);}"
              << "}"
              << "boxes.forEach(function(b){b.addEventListener('change',refresh);});"
              << "all.addEventListener('change',function(){boxes.forEach(function(b){b.checked=all.checked;});refresh();});"
