@@ -2401,7 +2401,8 @@ static void CollectUserCreatedForms(const std::wstring& keyPath,
 // allowlist is authoritative — only listed forms are exported. When the file
 // is missing or empty the exporter falls back to the registry reference
 // counter heuristic (referenceCount == 0).
-static std::map<std::wstring, std::vector<std::wstring>> LoadFormsAllowlist(bool* fileExists) {
+static std::map<std::wstring, std::vector<std::wstring>> LoadFormsAllowlist(bool* fileExists,
+                                                                            std::map<std::wstring, int>* excludedNames) {
     std::map<std::wstring, std::vector<std::wstring>> result;
     if (fileExists) {
         *fileExists = false;
@@ -2470,6 +2471,17 @@ static std::map<std::wstring, std::vector<std::wstring>> LoadFormsAllowlist(bool
             std::transform(section.begin(), section.end(), section.begin(), ::towlower);
             continue;
         }
+        // [排除]/[exclude]/[不分发]: names that must never be distributed,
+        // regardless of mode. Everything else is a per-queue (or global "*")
+        // strict-allowlist section.
+        if (section == L"排除" || section == L"exclude" || section == L"不分发") {
+            if (excludedNames) {
+                std::wstring lower(line);
+                std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+                (*excludedNames)[lower] = 1;
+            }
+            continue;
+        }
         result[section].push_back(line);
     }
     return result;
@@ -2485,16 +2497,19 @@ std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
     if (printerName.empty()) {
         return blob;
     }
+    // Candidate forms come from the machine-global forms registry only.
+    // A queue's own Forms key is driver territory (spooler/driver-created
+    // stock sizes), so queue-level entries are deliberately ignored.
     std::map<std::wstring, DWORD> userFormsInDb;
     CollectUserCreatedForms(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Forms", userFormsInDb);
-    CollectUserCreatedForms(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\" + printerName + L"\\Forms",
-                            userFormsInDb);
     bool allowlistFileExists = false;
+    std::map<std::wstring, int> excludedNames;
     const std::map<std::wstring, std::vector<std::wstring>> allowlist =
-        LoadFormsAllowlist(&allowlistFileExists);
-    const bool strictAllowlist = allowlistFileExists && !allowlist.empty();
+        LoadFormsAllowlist(&allowlistFileExists, &excludedNames);
+    // Strict mode only when the file defines allow sections for this queue
+    // (or globally); a file with just [排除] entries stays in automatic mode.
     std::map<std::wstring, int> allowedNames;
-    if (strictAllowlist) {
+    {
         std::wstring lowerQueue(printerName);
         std::transform(lowerQueue.begin(), lowerQueue.end(), lowerQueue.begin(), ::towlower);
         auto appendNames = [&allowedNames](const std::vector<std::wstring>& names) {
@@ -2513,12 +2528,19 @@ std::vector<unsigned char> ExportQueueForms(const std::wstring& printerName) {
             appendNames(queueIt->second);
         }
     }
+    const bool strictAllowlist = !allowedNames.empty();
     auto shouldExportForm = [&](const wchar_t* name) {
         std::wstring lower(name);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+        if (excludedNames.count(lower) > 0) {
+            return false;
+        }
         if (strictAllowlist) {
             return allowedNames.count(lower) > 0;
         }
+        // Automatic mode: any manually created form (reference count 0 in
+        // the global forms database) is distributed, so newly created paper
+        // sizes reach clients without touching distributed_forms.txt.
         const auto it = userFormsInDb.find(lower);
         return it != userFormsInDb.end() && it->second == 0;
     };
