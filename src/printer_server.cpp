@@ -2932,6 +2932,7 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
     const std::wstring devmodeCachePath = finalPath + L".devmode";
     const std::wstring formsCachePath = finalPath + L".forms";
     const std::wstring driverDataCachePath = finalPath + L".driverdata";
+    const std::wstring helperCachePath = finalPath + L".helper";
 
     if (FileExists(finalPath)) {
         bool upToDate = true;
@@ -2977,6 +2978,28 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
                 upToDate = (cached == driverDataBlob);
             } else {
                 upToDate = dataMatch;
+            }
+        }
+        if (upToDate) {
+            // The packaged helper EXE must match the current build too —
+            // otherwise updating the helper (e.g. new forms-sync behaviour)
+            // never reaches clients while the queue payloads stay unchanged.
+            const std::wstring helperPath =
+                JoinPath(GetModuleDirectory(), L"PrtEasyServer-DevmodeApply.exe");
+            if (FileExists(helperPath)) {
+                std::ifstream in(helperPath, std::ios::binary);
+                std::vector<unsigned char> currentHelper;
+                if (in) {
+                    currentHelper.assign(std::istreambuf_iterator<char>(in),
+                                         std::istreambuf_iterator<char>());
+                }
+                std::ifstream cachedIn(helperCachePath, std::ios::binary);
+                std::vector<unsigned char> cachedHelper;
+                if (cachedIn) {
+                    cachedHelper.assign(std::istreambuf_iterator<char>(cachedIn),
+                                        std::istreambuf_iterator<char>());
+                }
+                upToDate = (!currentHelper.empty() && cachedHelper == currentHelper);
             }
         }
         if (upToDate) {
@@ -3042,6 +3065,25 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
         if (out) {
             out.write(reinterpret_cast<const char*>(driverDataBlob.data()),
                       static_cast<std::streamsize>(driverDataBlob.size()));
+        }
+    }
+    {
+        // Record which helper EXE went into the freshly built archive so the
+        // up-to-date check above can detect helper-only updates.
+        const std::wstring helperPath =
+            JoinPath(GetModuleDirectory(), L"PrtEasyServer-DevmodeApply.exe");
+        std::ifstream in(helperPath, std::ios::binary);
+        if (in) {
+            std::vector<unsigned char> currentHelper(
+                (std::istreambuf_iterator<char>(in)),
+                std::istreambuf_iterator<char>());
+            if (!currentHelper.empty()) {
+                std::ofstream out(helperCachePath, std::ios::binary | std::ios::trunc);
+                if (out) {
+                    out.write(reinterpret_cast<const char*>(currentHelper.data()),
+                              static_cast<std::streamsize>(currentHelper.size()));
+                }
+            }
         }
     }
     return true;
