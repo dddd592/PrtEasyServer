@@ -4742,7 +4742,7 @@ std::string PrinterServer::RenderWebPage() const {
              << "var bat=document.getElementById('batch-bat');"
              << "var drv=document.getElementById('batch-driver');"
              << "var count=document.getElementById('batch-count');"
-             << "var tpl=" << HtmlEscape(WideToUtf8(JsonEscape(batchSelectedTemplate))) << ";"
+             << "var tpl=\"" << ReplaceAll(WideToUtf8(JsonEscape(batchSelectedTemplate)), "<", "\\u003c") << "\";"
              << "function ids(){var a=[];boxes.forEach(function(b){if(b.checked)a.push(b.value);});return a.join(',');}"
              << "function refresh(){"
              << "var v=ids();var n=0;boxes.forEach(function(b){if(b.checked)n++;});"
