@@ -162,6 +162,7 @@ private:
                                        const std::vector<unsigned char>& formsBlob,
                                        const std::vector<unsigned char>& driverDataBlob,
                                        std::wstring* errorText) const;
+    std::wstring GetDriverArchiveDirectory() const;
     std::wstring GetDriverArchivePath(const std::wstring& driverName) const;
     void StartDriverPackagingThread();
     void DriverPackagingWorker();
