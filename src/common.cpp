@@ -530,6 +530,215 @@ bool WriteZipArchiveForDirectory(const std::wstring& sourceDirectory,
     return true;
 }
 
+namespace {
+
+unsigned short ReadLe16(const std::vector<unsigned char>& blob, std::size_t offset) {
+    if (offset + 2 > blob.size()) {
+        return 0;
+    }
+    return static_cast<unsigned short>(blob[offset]) |
+           static_cast<unsigned short>(static_cast<unsigned short>(blob[offset + 1]) << 8);
+}
+
+unsigned int ReadLe32(const std::vector<unsigned char>& blob, std::size_t offset) {
+    if (offset + 4 > blob.size()) {
+        return 0;
+    }
+    return static_cast<unsigned int>(blob[offset]) |
+           (static_cast<unsigned int>(blob[offset + 1]) << 8) |
+           (static_cast<unsigned int>(blob[offset + 2]) << 16) |
+           (static_cast<unsigned int>(blob[offset + 3]) << 24);
+}
+
+} // namespace
+
+bool MergeZipArchives(const std::vector<std::pair<std::wstring, std::wstring>>& sources,
+                      const std::wstring& zipPath,
+                      std::wstring* errorText) {
+    struct MergedRecord {
+        std::string name;
+        std::vector<unsigned char> data;
+        unsigned int crc = 0;
+        unsigned int size = 0;
+        unsigned int offset = 0;
+        unsigned short flags = 0;
+        unsigned short method = 0;
+        unsigned short dosTime = 0;
+        unsigned short dosDate = 0;
+    };
+
+    std::vector<MergedRecord> records;
+    for (const auto& source : sources) {
+        std::ifstream in(source.first, std::ios::binary);
+        if (!in) {
+            if (errorText) {
+                *errorText = L"Unable to read the source ZIP archive: " + source.first;
+            }
+            return false;
+        }
+        std::vector<unsigned char> blob((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        in.close();
+        // Locate the end-of-central-directory record (signature 0x06054b50)
+        // scanning backwards from the tail — the comment is normally empty.
+        std::size_t eocd = std::size_t(-1);
+        if (blob.size() >= 22) {
+            for (std::size_t i = blob.size() - 22 + 1; i-- > 0;) {
+                if (ReadLe32(blob, i) == 0x06054b50u) {
+                    eocd = i;
+                    break;
+                }
+            }
+        }
+        if (eocd == std::size_t(-1)) {
+            if (errorText) {
+                *errorText = L"Source ZIP archive has no central directory: " + source.first;
+            }
+            return false;
+        }
+        const unsigned short entryCount = ReadLe16(blob, eocd + 10);
+        const unsigned int directoryOffset = ReadLe32(blob, eocd + 16);
+
+        std::size_t cursor = directoryOffset;
+        for (unsigned short n = 0; n < entryCount; ++n) {
+            if (cursor + 46 > blob.size() || ReadLe32(blob, cursor) != 0x02014b50u) {
+                if (errorText) {
+                    *errorText = L"Corrupt central directory in: " + source.first;
+                }
+                return false;
+            }
+            MergedRecord record;
+            record.flags = ReadLe16(blob, cursor + 8);
+            record.method = ReadLe16(blob, cursor + 10);
+            record.dosTime = ReadLe16(blob, cursor + 12);
+            record.dosDate = ReadLe16(blob, cursor + 14);
+            record.crc = ReadLe32(blob, cursor + 16);
+            record.size = ReadLe32(blob, cursor + 20);
+            const unsigned int uncompressedSize = ReadLe32(blob, cursor + 24);
+            const unsigned short nameLength = ReadLe16(blob, cursor + 28);
+            const unsigned short extraLength = ReadLe16(blob, cursor + 30);
+            const unsigned short commentLength = ReadLe16(blob, cursor + 32);
+            const unsigned int localOffset = ReadLe32(blob, cursor + 42);
+            const std::string entryName(reinterpret_cast<const char*>(blob.data()) + cursor + 46, nameLength);
+            cursor += 46u + nameLength + extraLength + commentLength;
+
+            // Raw compressed bytes start after the local header's own
+            // name/extra lengths (which may differ from the central copy).
+            if (localOffset + 30 > blob.size()) {
+                if (errorText) {
+                    *errorText = L"Corrupt local header in: " + source.first;
+                }
+                return false;
+            }
+            const unsigned short localNameLength = ReadLe16(blob, localOffset + 26);
+            const unsigned short localExtraLength = ReadLe16(blob, localOffset + 28);
+            const std::size_t dataStart = localOffset + 30u + localNameLength + localExtraLength;
+            if (dataStart + record.size > blob.size()) {
+                if (errorText) {
+                    *errorText = L"Truncated entry data in: " + source.first;
+                }
+                return false;
+            }
+            record.data.assign(blob.begin() + static_cast<std::ptrdiff_t>(dataStart),
+                               blob.begin() + static_cast<std::ptrdiff_t>(dataStart + record.size));
+            (void)uncompressedSize;
+
+            const std::string prefixUtf8 = WideToUtf8(source.second);
+            std::string newName = prefixUtf8 + entryName;
+            const bool nonAscii = std::any_of(newName.begin(), newName.end(),
+                                              [](unsigned char c) { return c >= 0x80; });
+            if (nonAscii) {
+                record.flags |= 0x0800u; // bit 11: UTF-8 name
+            }
+            record.name = std::move(newName);
+            records.push_back(std::move(record));
+        }
+    }
+
+    std::ofstream out(zipPath, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (errorText) {
+            *errorText = L"Unable to create the merged ZIP archive file.";
+        }
+        return false;
+    }
+
+    unsigned int currentOffset = 0;
+    for (MergedRecord& record : records) {
+        record.offset = currentOffset;
+        std::string localHeader;
+        AppendLe32(localHeader, 0x04034b50u);          // local file header signature
+        AppendLe16(localHeader, 20);                   // version needed to extract
+        AppendLe16(localHeader, record.flags);
+        AppendLe16(localHeader, record.method);
+        AppendLe16(localHeader, record.dosTime);
+        AppendLe16(localHeader, record.dosDate);
+        AppendLe32(localHeader, record.crc);
+        AppendLe32(localHeader, record.size);          // compressed size
+        AppendLe32(localHeader, record.size);          // uncompressed size (stored)
+        AppendLe16(localHeader, static_cast<unsigned short>(record.name.size()));
+        AppendLe16(localHeader, 0);                    // extra field length
+        localHeader += record.name;
+
+        out.write(localHeader.data(), static_cast<std::streamsize>(localHeader.size()));
+        out.write(reinterpret_cast<const char*>(record.data.data()),
+                  static_cast<std::streamsize>(record.data.size()));
+        if (!out) {
+            if (errorText) {
+                *errorText = L"Failed writing to the merged ZIP archive.";
+            }
+            return false;
+        }
+        currentOffset += static_cast<unsigned int>(localHeader.size()) + record.size;
+    }
+
+    const unsigned int centralStartOffset = currentOffset;
+    for (const MergedRecord& record : records) {
+        std::string header;
+        AppendLe32(header, 0x02014b50u);               // central directory signature
+        AppendLe16(header, 20);                        // version made by
+        AppendLe16(header, 20);                        // version needed to extract
+        AppendLe16(header, record.flags);
+        AppendLe16(header, record.method);
+        AppendLe16(header, record.dosTime);
+        AppendLe16(header, record.dosDate);
+        AppendLe32(header, record.crc);
+        AppendLe32(header, record.size);               // compressed size
+        AppendLe32(header, record.size);               // uncompressed size
+        AppendLe16(header, static_cast<unsigned short>(record.name.size()));
+        AppendLe16(header, 0);                         // extra field length
+        AppendLe16(header, 0);                         // comment length
+        AppendLe16(header, 0);                         // disk number start
+        AppendLe16(header, 0);                         // internal attributes
+        AppendLe32(header, 0);                         // external attributes
+        AppendLe32(header, record.offset);
+        header += record.name;
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        currentOffset += static_cast<unsigned int>(header.size());
+    }
+    const unsigned int centralSize = currentOffset - centralStartOffset;
+
+    std::string eocd;
+    AppendLe32(eocd, 0x06054b50u);                     // end of central directory
+    AppendLe16(eocd, 0);                               // disk number
+    AppendLe16(eocd, 0);                               // disk with central directory
+    AppendLe16(eocd, static_cast<unsigned short>(records.size()));
+    AppendLe16(eocd, static_cast<unsigned short>(records.size()));
+    AppendLe32(eocd, centralSize);
+    AppendLe32(eocd, centralStartOffset);
+    AppendLe16(eocd, 0);                               // comment length
+    out.write(eocd.data(), static_cast<std::streamsize>(eocd.size()));
+
+    out.close();
+    if (!out) {
+        if (errorText) {
+            *errorText = L"Failed flushing the merged ZIP archive to disk.";
+        }
+        return false;
+    }
+    return true;
+}
+
 std::wstring ReadUtf8File(const std::wstring& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input.is_open()) {

@@ -2172,6 +2172,89 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
         return;
     }
 
+    // Batch endpoints: /download/batch/<ids>.bat and /driver/batch/<ids>.zip
+    // where <ids> is a comma-separated list of printer indices, e.g. "0,2,4".
+    // Must be matched BEFORE the plain /download/ and /driver/ prefixes:
+    // their atoi() would read "batch/0,2" as printer 0.
+    const auto parseBatchSelection = [&entries](const std::string& token,
+                                                std::vector<WebPrinterEntry>* selected) {
+        std::vector<int> indices;
+        std::string current;
+        const auto flush = [&]() {
+            if (!current.empty()) {
+                indices.push_back(std::atoi(current.c_str()));
+                current.clear();
+            }
+        };
+        for (const char ch : token) {
+            if (ch == ',') {
+                flush();
+            } else {
+                current.push_back(ch);
+            }
+        }
+        flush();
+        std::vector<int> seen;
+        for (int index : indices) {
+            if (std::find(seen.begin(), seen.end(), index) != seen.end()) {
+                continue;
+            }
+            seen.push_back(index);
+            for (const WebPrinterEntry& entry : entries) {
+                if (entry.index == index) {
+                    selected->push_back(entry);
+                    break;
+                }
+            }
+        }
+        std::sort(selected->begin(), selected->end(),
+                  [](const WebPrinterEntry& a, const WebPrinterEntry& b) { return a.index < b.index; });
+    };
+
+    if (path.rfind("/download/batch/", 0) == 0 && path.size() > 21) {
+        std::string token = path.substr(16);
+        if (token.size() > 4 && token.compare(token.size() - 4, 4, ".bat") == 0) {
+            token.resize(token.size() - 4);
+            std::vector<WebPrinterEntry> selected;
+            parseBatchSelection(token, &selected);
+            if (!selected.empty()) {
+                const std::wstring batchName = L"PrtEasyServer-Batch-Setup.bat";
+                const std::string body = WideToUtf8(BuildBatchInstallerBatchContent(selected));
+                std::vector<std::pair<std::string, std::string>> headers;
+                headers.push_back({"Content-Disposition", "attachment; filename=\"PrtEasyServer-Batch-Setup.bat\""});
+                SendHttpResponse(clientSocket, 200, "OK", "application/octet-stream", body, headers);
+                return;
+            }
+        }
+    }
+
+    if (path.rfind("/driver/batch/", 0) == 0 && path.size() > 18) {
+        std::string token = path.substr(14);
+        if (token.size() > 4 && token.compare(token.size() - 4, 4, ".zip") == 0) {
+            token.resize(token.size() - 4);
+            std::vector<WebPrinterEntry> selected;
+            parseBatchSelection(token, &selected);
+            if (!selected.empty()) {
+                // One-off merged archive: unique temp name inside the packages
+                // folder, streamed out and deleted right after the transfer.
+                const std::wstring zipPath = JoinPath(
+                    GetDriverArchiveDirectory(),
+                    L"batch_" + std::to_wstring(::GetCurrentProcessId()) + L"_" +
+                        std::to_wstring(::GetTickCount()) + L".zip");
+                std::wstring errorText;
+                const bool built = BuildBatchDriverArchive(selected, zipPath, &errorText);
+                if (built && FileExists(zipPath)) {
+                    SendHttpFile(clientSocket, zipPath, "application/zip", "PrtEasyServer-Batch.zip");
+                } else {
+                    SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8",
+                                     WideToUtf8(errorText.empty() ? L"Driver package unavailable." : errorText));
+                }
+                DeleteFileW(zipPath.c_str());
+                return;
+            }
+        }
+    }
+
     if (path.rfind("/download/", 0) == 0 && path.size() > 14) {
         const std::string token = path.substr(10);
         const std::size_t dot = token.find('.');
@@ -3835,6 +3918,686 @@ if ($printerInstalled) {
     return batch.str();
 }
 
+bool PrinterServer::BuildBatchDriverArchive(const std::vector<WebPrinterEntry>& entries,
+                                            const std::wstring& zipPath,
+                                            std::wstring* errorText) {
+    // One merged archive; each selected printer keeps its own pkg_<n>/ sub
+    // folder (driver files + devmode/forms/driverdata payloads + helper EXE).
+    // The numbering must match BuildBatchInstallerBatchContent exactly, so
+    // CAPT-class printers consume a folder number even though they ship no
+    // payload (clients use an inbox class driver for them).
+    std::vector<std::pair<std::wstring, std::wstring>> sources;
+    int position = 0;
+    for (const WebPrinterEntry& entry : entries) {
+        const int positionIndex = position++;
+        if (entry.captClass) {
+            continue;
+        }
+        std::wstring archivePath;
+        std::wstring archiveError;
+        if (!EnsureDriverArchive(entry, &archivePath, &archiveError) || !FileExists(archivePath)) {
+            Log(FormatString(UiText(L"Batch package: skipping %s (%s)",
+                                    L"批次驅動包：略過 %s (%s)").c_str(),
+                             entry.printerName.c_str(), archiveError.c_str()));
+            continue;
+        }
+        sources.emplace_back(archivePath, L"pkg_" + std::to_wstring(positionIndex) + L"/");
+    }
+    if (sources.empty()) {
+        if (errorText) {
+            *errorText = L"No driver package could be prepared for the selected printers.";
+        }
+        return false;
+    }
+    return MergeZipArchives(sources, zipPath, errorText);
+}
+
+std::wstring PrinterServer::BuildBatchInstallerBatchContent(const std::vector<WebPrinterEntry>& entries) const {
+    const AppConfig config = GetConfigCopy();
+    LocalizationManager localizer;
+    localizer.Initialize(config.language);
+
+    const auto escapePsLiteral = [](const std::wstring& value) {
+        return ReplaceAll(value, L"'", L"''");
+    };
+
+    // Per-printer hashtable lines. Position index matches
+    // BuildBatchDriverArchive so pkg_<n>/ folders line up with the ZIP.
+    std::vector<std::wstring> printerLines;
+    int position = 0;
+    for (const WebPrinterEntry& entry : entries) {
+        const std::wstring pkgFolder = entry.captClass
+                                           ? std::wstring()
+                                           : (L"pkg_" + std::to_wstring(position));
+        ++position;
+        std::wstring infName;
+        DriverManifestInfo manifest;
+        std::wstring manifestError;
+        if (QueryDriverManifest(entry, &manifest, &manifestError)) {
+            infName = manifest.infPath.substr(manifest.infPath.find_last_of(L"\\/") + 1);
+        }
+        std::wostringstream line;
+        line << L"    @{ name='" << escapePsLiteral(entry.printerName)
+             << L"'; portName='" << escapePsLiteral(entry.tcpPortName)
+             << L"'; hostName='" << escapePsLiteral(entry.hostName)
+             << L"'; hostIp='" << escapePsLiteral(entry.hostIp)
+             << L"'; portNumber=" << entry.port
+             << L"; driverName='" << escapePsLiteral(entry.driverName)
+             << L"'; infName='" << escapePsLiteral(infName)
+             << L"'; pkgFolder='" << pkgFolder
+             << L"'; captMode=" << (entry.captClass ? 1 : 0)
+             << L"; addrMode='" << NormalizeAddrMode(entry.addrMode) << L"' }";
+        printerLines.push_back(line.str());
+    }
+    std::wstring printerList;
+    for (std::size_t i = 0; i < printerLines.size(); ++i) {
+        if (i > 0) {
+            printerList += L"\r\n";
+        }
+        printerList += printerLines[i];
+        if (i + 1 < printerLines.size()) {
+            printerList += L",";
+        }
+    }
+
+    std::wstring psScriptTemplate;
+    psScriptTemplate.reserve(40000);
+    psScriptTemplate += LR"PS(
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+$batchZipName = '__BATCH_ZIP_NAME__'
+$multiTitle = '__INSTALLER_MULTI_TITLE__'
+$multiBody = '__INSTALLER_MULTI_BODY__'
+$multiFailPrefix = '__INSTALLER_MULTI_FAIL__'
+$createPortError = '__INSTALLER_ERROR_CREATE_PORT__'
+$scriptDir = $env:SCRIPT_DIR
+if (($null -eq $scriptDir) -or ([string]$scriptDir).Trim() -eq '') {
+    $scriptDir = (Get-Location).Path
+}
+$batchZipPath = Join-Path -Path $scriptDir -ChildPath $batchZipName
+$batchTempRoot = Join-Path -Path $env:TEMP -ChildPath 'PrtEasyServer_Batch'
+function Write-SetupLog($message) {
+    try {
+        $logPath = Join-Path -Path $env:TEMP -ChildPath 'PrtEasyServer_setup.log'
+        ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $message) | Out-File -LiteralPath $logPath -Append -Encoding utf8
+    } catch {
+    }
+}
+function Test-Command($name) {
+    return [bool](Get-Command -Name $name -ErrorAction SilentlyContinue)
+}
+function Escape-WqlValue($value) {
+    if ($null -eq $value) { return '' }
+    return ([string]$value).Replace("'", "''")
+}
+function Get-PrintingAdminScript($scriptName) {
+    $baseFolder = Join-Path -Path $env:WINDIR -ChildPath 'System32/Printing_Admin_Scripts'
+    $candidates = @()
+    foreach ($language in @($PSUICulture, $PSCulture, 'en-US')) {
+        if (($null -ne $language) -and ([string]$language).Trim() -ne '') {
+            $candidates += (Join-Path -Path $baseFolder -ChildPath ($language + '/' + $scriptName))
+        }
+    }
+    $candidates += (Join-Path -Path $baseFolder -ChildPath $scriptName)
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) {
+            return $candidate
+        }
+    }
+    return $null
+}
+# How each printer port targets the server. AUTO (default): probe the server
+# computer name first so the connection survives DHCP address changes on the
+# server; if the name is unreachable from this client (DNS/mDNS miss, name
+# change), fall back to the numeric IPv4 address captured when the installer
+# was generated. 'ip' uses the address directly; 'name' uses the name directly.
+function Test-ServerReachable($candidateHost, $candidatePort) {
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $client.Connect($candidateHost, [int]$candidatePort)
+        return [bool]$client.Connected
+    } catch {
+        return $false
+    } finally {
+        if ($client) { $client.Close() }
+    }
+}
+function Get-InstalledPrinterPort($targetPortName) {
+    if (Test-Command 'Get-PrinterPort') {
+        return Get-PrinterPort -Name $targetPortName -ErrorAction SilentlyContinue
+    }
+    $escaped = Escape-WqlValue $targetPortName
+    return Get-WmiObject -Class Win32_TCPIPPrinterPort -Filter ('Name=''' + $escaped + '''') -ErrorAction SilentlyContinue
+}
+function Ensure-PrinterPort($targetPortName, $targetHostName, $targetPortNumber) {
+    $existing = Get-InstalledPrinterPort $targetPortName
+    if ($existing) {
+        # The port name exists, but it may point at an old host or port number
+        # (server settings changed since the last install). Update in place.
+        $currentHost = ''
+        $currentPort = 0
+        try {
+            if ($existing.PSObject.Properties['PrinterHostAddress']) {
+                $currentHost = [string]$existing.PrinterHostAddress
+            } elseif ($existing.PSObject.Properties['HostAddress']) {
+                $currentHost = [string]$existing.HostAddress
+            }
+            if ($existing.PSObject.Properties['PortNumber']) {
+                $currentPort = [int]$existing.PortNumber
+            }
+        } catch { }
+        if (($currentHost -eq $targetHostName) -and ($currentPort -eq [int]$targetPortNumber)) {
+            return $true
+        }
+        if (Test-Command 'Set-PrinterPort') {
+            try {
+                Set-PrinterPort -Name $targetPortName -PrinterHostAddress $targetHostName -PortNumber ([int]$targetPortNumber) -ErrorAction Stop
+                return $true
+            } catch { }
+        }
+        try {
+            $wmiPort = Get-WmiObject -Class Win32_TCPIPPrinterPort -Filter ('Name=''' + (Escape-WqlValue $targetPortName) + '''') -ErrorAction Stop
+            if ($wmiPort) {
+                $wmiPort.HostAddress = $targetHostName
+                $wmiPort.PortNumber = [int]$targetPortNumber
+                $wmiPort.Put() | Out-Null
+            }
+        } catch { }
+        return $true
+    }
+    if (Test-Command 'Add-PrinterPort') {
+        Add-PrinterPort -Name $targetPortName -PrinterHostAddress $targetHostName -PortNumber $targetPortNumber
+        return [bool](Get-InstalledPrinterPort $targetPortName)
+    }
+    $prnport = Get-PrintingAdminScript 'prnport.vbs'
+    if (-not $prnport) {
+        return $false
+    }
+    $portArgs = @('//nologo', $prnport, '-a', '-r', $targetPortName, '-h', $targetHostName, '-o', 'raw', '-n', [string]$targetPortNumber)
+    $portProcess = Start-Process -FilePath 'cscript.exe' -ArgumentList $portArgs -PassThru -Wait -WindowStyle Hidden
+    if ($portProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 500 }
+    return [bool](Get-InstalledPrinterPort $targetPortName)
+}
+function Get-InstalledDriver($targetName) {
+    if (($null -eq $targetName) -or ([string]$targetName).Trim() -eq '') { return $null }
+    if (Test-Command 'Get-PrinterDriver') {
+        $matched = Get-PrinterDriver -Name $targetName -ErrorAction SilentlyContinue
+        if (-not $matched) {
+            $matched = Get-PrinterDriver -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -eq $targetName -or $_.Name -like ($targetName + '*') -or $targetName -like ($_.Name + '*') } |
+                Select-Object -First 1
+        }
+        if ($matched) { return $matched }
+    }
+    $drivers = Get-WmiObject -Class Win32_PrinterDriver -ErrorAction SilentlyContinue
+    if (-not $drivers) { return $null }
+    return $drivers |
+        Where-Object { $_.Name -eq $targetName -or $_.Name -like ($targetName + '*') -or $targetName -like ($_.Name + '*') } |
+        Select-Object -First 1
+}
+function Get-InstalledPrinter($targetPrinterName) {
+    if (Test-Command 'Get-Printer') {
+        return Get-Printer -Name $targetPrinterName -ErrorAction SilentlyContinue
+    }
+    $escaped = Escape-WqlValue $targetPrinterName
+    return Get-WmiObject -Class Win32_Printer -Filter ('Name=''' + $escaped + '''') -ErrorAction SilentlyContinue
+}
+function Expand-ZipCompat($zipPath, $destinationPath) {
+    if (Test-Path -LiteralPath $destinationPath) {
+        Remove-Item -LiteralPath $destinationPath -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $destinationPath -Force | Out-Null
+    if (Test-Command 'Expand-Archive') {
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $destinationPath -Force
+        return
+    }
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $destinationPath)
+        return
+    } catch {
+    }
+    $shell = New-Object -ComObject Shell.Application
+    $archiveNamespace = $shell.NameSpace($zipPath)
+    $destinationNamespace = $shell.NameSpace($destinationPath)
+    if ($archiveNamespace -and $destinationNamespace) {
+        $destinationNamespace.CopyHere($archiveNamespace.Items(), 16)
+        Start-Sleep -Seconds 2
+        return
+    }
+    throw 'The driver package could not be extracted.'
+}
+function Install-DriverFromInf($infPath, $modelName) {
+    # pnputil first: it stages the package through the PnP driver store with
+    # proper catalog validation (printui /ia fails silently on some Windows
+    # 11 builds even for perfectly signed packages).
+    if (Test-Path -LiteralPath (Join-Path -Path $env:WINDIR -ChildPath 'System32\pnputil.exe')) {
+        Write-SetupLog ('pnputil /add-driver ' + $infPath)
+        $pnputilArgs = @('/add-driver', ('"{0}"' -f $infPath), '/install')
+        $pnputilProcess = Start-Process -FilePath 'pnputil.exe' -ArgumentList $pnputilArgs -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput ($env:TEMP + '\PrtEasyServer_pnputil_out.txt') -RedirectStandardError ($env:TEMP + '\PrtEasyServer_pnputil_err.txt')
+        Write-SetupLog ('pnputil exit=' + $pnputilProcess.ExitCode)
+        Start-Sleep -Milliseconds 500
+        $resolved = Get-InstalledDriver $modelName
+        if ($resolved) {
+            Write-SetupLog ('pnputil staged driver: ' + $resolved.Name)
+            return $resolved
+        }
+    }
+    $printUiArgs = @(
+        'printui.dll,PrintUIEntry',
+        '/ia',
+        ('/m "{0}"' -f $modelName),
+        ('/f "{0}"' -f $infPath),
+        '/q'
+    )
+    $installProcess = Start-Process -FilePath 'rundll32.exe' -ArgumentList $printUiArgs -PassThru -Wait -WindowStyle Hidden
+    Write-SetupLog ('printui /ia exit=' + $installProcess.ExitCode + ' model=' + $modelName)
+    if ($installProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 800 }
+    return Get-InstalledDriver $modelName
+}
+function Install-PrinterFromInf($infPath, $modelName, $targetPrinterName, $targetPortName) {
+    $printUiArgs = @(
+        'printui.dll,PrintUIEntry',
+        '/if',
+        ('/b "{0}"' -f $targetPrinterName),
+        ('/f "{0}"' -f $infPath),
+        ('/r "{0}"' -f $targetPortName),
+        ('/m "{0}"' -f $modelName),
+        '/z',
+        '/q'
+    )
+    $installProcess = Start-Process -FilePath 'rundll32.exe' -ArgumentList $printUiArgs -PassThru -Wait -WindowStyle Hidden
+    if ($installProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 1200 }
+    return Get-InstalledPrinter $targetPrinterName
+}
+function Install-DriverPackage($rootPath, $expectedInfName, $modelName) {
+    $candidateInfs = @()
+    if (($null -ne $expectedInfName) -and ([string]$expectedInfName).Trim() -ne '') {
+        foreach ($item in (Get-ChildItem -LiteralPath $rootPath -Filter $expectedInfName -Recurse -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })) {
+            if ($candidateInfs -notcontains $item.FullName) { $candidateInfs += $item.FullName }
+        }
+    }
+    foreach ($item in (Get-ChildItem -LiteralPath $rootPath -Filter '*.inf' -Recurse -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })) {
+        if ($candidateInfs -notcontains $item.FullName) { $candidateInfs += $item.FullName }
+    }
+    foreach ($infPath in $candidateInfs) {
+        try {
+            $resolved = Install-DriverFromInf $infPath $modelName
+            if ($resolved) { return (New-Object PSObject -Property @{ Name = $resolved.Name; InfPath = $infPath }) }
+        } catch {
+        }
+    }
+    return $null
+}
+function Install-PrinterPackage($rootPath, $expectedInfName, $modelNames, $targetPrinterName, $targetPortName) {
+    $candidateInfs = @()
+    if (($null -ne $expectedInfName) -and ([string]$expectedInfName).Trim() -ne '') {
+        foreach ($item in (Get-ChildItem -LiteralPath $rootPath -Filter $expectedInfName -Recurse -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })) {
+            if ($candidateInfs -notcontains $item.FullName) { $candidateInfs += $item.FullName }
+        }
+    }
+    foreach ($item in (Get-ChildItem -LiteralPath $rootPath -Filter '*.inf' -Recurse -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })) {
+        if ($candidateInfs -notcontains $item.FullName) { $candidateInfs += $item.FullName }
+    }
+    foreach ($infPath in $candidateInfs) {
+        foreach ($modelName in $modelNames) {
+            if (($null -eq $modelName) -or ([string]$modelName).Trim() -eq '') { continue }
+            try {
+                $installedPrinter = Install-PrinterFromInf $infPath $modelName $targetPrinterName $targetPortName
+                if ($installedPrinter) { return $installedPrinter }
+            } catch {
+            }
+        }
+    }
+    return $null
+}
+function Apply-PrinterDevmode($printerName, $devmodePath, $formsPath, $driverDataPath) {
+    # Preferred: native helper shipped next to the payload (correct struct
+    # layouts + zeroed slack). It also recreates the server's user-defined
+    # paper forms and imports the driver-private registry data before applying.
+    $helper = Join-Path -Path (Split-Path -Parent $devmodePath) -ChildPath 'PrtEasyServer-DevmodeApply.exe'
+    if (Test-Path -LiteralPath $helper) {
+        try {
+            $helperArgs = @($printerName, $devmodePath)
+            if (($null -ne $formsPath) -and (Test-Path -LiteralPath $formsPath)) { $helperArgs += $formsPath }
+            if (($null -ne $driverDataPath) -and (Test-Path -LiteralPath $driverDataPath)) { $helperArgs += $driverDataPath }
+            $lines = @(& $helper @helperArgs 2>&1 | ForEach-Object { [string]$_ })
+            Write-SetupLog ('devmode helper: ' + ($lines -join ' | '))
+        } catch {
+            Write-SetupLog ('devmode helper failed: ' + $_.Exception.Message)
+        }
+        return
+    }
+    # Fallback: inline P/Invoke. PRINTER_INFO_8W/9W are pointer-only structs
+    # ({ DEVMODEW *pDevMode; }): the pointer sits at offset 0.
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($devmodePath)
+        if (($null -eq $bytes) -or ($bytes.Length -lt 72)) {
+            Write-SetupLog 'devmode apply skipped: payload too small'
+            return
+        }
+        $dmSize = [BitConverter]::ToUInt16($bytes, 68)
+        $dmExtra = [BitConverter]::ToUInt16($bytes, 70)
+        if (($dmSize -lt 72) -or (($dmSize + $dmExtra) -ne $bytes.Length)) {
+            Write-SetupLog ('devmode apply skipped: size mismatch (dmSize=' + $dmSize + ' dmExtra=' + $dmExtra + ' file=' + $bytes.Length + ')')
+            return
+        }
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PrtDevmode {
+    public struct PRINTER_DEFAULTS {
+        public IntPtr pDatatype;
+        public IntPtr pDevMode;
+        public uint DesiredAccess;
+    }
+    [DllImport("winspool.drv", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool OpenPrinter(string pPrinterName, out IntPtr phPrinter, ref PRINTER_DEFAULTS pDefault);
+    [DllImport("winspool.drv", SetLastError=true)]
+    public static extern bool ClosePrinter(IntPtr hPrinter);
+    [DllImport("winspool.drv", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern int DocumentProperties(IntPtr hWnd, IntPtr hPrinter, string pDeviceName, IntPtr pDevModeOutput, IntPtr pDevModeInput, int fMode);
+    [DllImport("winspool.drv", SetLastError=true)]
+    public static extern bool SetPrinter(IntPtr hPrinter, int level, IntPtr buffer, int command);
+}
+"@
+        $hPrinter = [IntPtr]::Zero
+        $defaults = New-Object PrtDevmode+PRINTER_DEFAULTS
+        $defaults.DesiredAccess = 0xF000C  # PRINTER_ALL_ACCESS
+        if (-not [PrtDevmode]::OpenPrinter($printerName, [ref]$hPrinter, [ref]$defaults)) {
+            Write-SetupLog 'devmode apply failed: OpenPrinter denied'
+            return
+        }
+        try {
+            $required = [PrtDevmode]::DocumentProperties([IntPtr]::Zero, $hPrinter, $printerName, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+            if ($required -ne $bytes.Length) {
+                Write-SetupLog ('devmode apply skipped: driver expects ' + $required + ' bytes, payload is ' + $bytes.Length)
+                return
+            }
+            $dmBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length + 64)
+            try {
+                [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $dmBuffer, $bytes.Length)
+                $infoBuffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal(256)
+                try {
+                    [System.Runtime.InteropServices.Marshal]::WriteIntPtr($infoBuffer, 0, $dmBuffer)
+                    $okGlobal = [PrtDevmode]::SetPrinter($hPrinter, 8, $infoBuffer, 0)
+                    $okPerUser = [PrtDevmode]::SetPrinter($hPrinter, 9, $infoBuffer, 0)
+                    Write-SetupLog ('devmode applied: global=' + $okGlobal + ' perUser=' + $okPerUser)
+                } finally {
+                    [System.Runtime.InteropServices.Marshal]::FreeHGlobal($infoBuffer)
+                }
+            } finally {
+                [System.Runtime.InteropServices.Marshal]::FreeHGlobal($dmBuffer)
+            }
+        } finally {
+            [PrtDevmode]::ClosePrinter($hPrinter) | Out-Null
+        }
+    } catch {
+        Write-SetupLog ('devmode apply failed: ' + $_.Exception.Message)
+    }
+}
+function Ensure-PrinterQueue($targetPrinterName, $targetDriverName, $targetPortName) {
+    $existing = Get-InstalledPrinter $targetPrinterName
+    if ($existing) {
+        # Queue already exists: re-point it at the current port so changed
+        # server ports take effect without deleting the queue manually.
+        $currentPort = ''
+        try { $currentPort = [string]$existing.PortName } catch { }
+        if ($currentPort -ne $targetPortName) {
+            if (Test-Command 'Set-Printer') {
+                try {
+                    Set-Printer -Name $targetPrinterName -PortName $targetPortName -ErrorAction Stop
+                    return $true
+                } catch { }
+            }
+            try {
+                $wmiPrinter = Get-WmiObject -Class Win32_Printer -Filter ('Name=''' + (Escape-WqlValue $targetPrinterName) + '''') -ErrorAction Stop
+                if ($wmiPrinter) {
+                    $wmiPrinter.PortName = $targetPortName
+                    $wmiPrinter.Put() | Out-Null
+                }
+            } catch { }
+        }
+        return $true
+    }
+    if (Test-Command 'Add-Printer') {
+        Add-Printer -Name $targetPrinterName -DriverName $targetDriverName -PortName $targetPortName
+        return [bool](Get-InstalledPrinter $targetPrinterName)
+    }
+    $prnmngr = Get-PrintingAdminScript 'prnmngr.vbs'
+    if (-not $prnmngr) { return $false }
+    $printerArgs = @('//nologo', $prnmngr, '-a', '-p', $targetPrinterName, '-m', $targetDriverName, '-r', $targetPortName)
+    $printerProcess = Start-Process -FilePath 'cscript.exe' -ArgumentList $printerArgs -PassThru -Wait -WindowStyle Hidden
+    if ($printerProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 800 }
+    return [bool](Get-InstalledPrinter $targetPrinterName)
+}
+$printers = @(
+__PRINTERS_LIST__
+)
+$okNames = @()
+$failNames = @()
+$batchExpanded = $false
+if (Test-Path -LiteralPath $batchZipPath) {
+    try {
+        Write-SetupLog ('batch installer start; zip=' + $batchZipPath + ' printers=' + $printers.Count)
+        Expand-ZipCompat $batchZipPath $batchTempRoot
+        $batchExpanded = $true
+    } catch {
+        Write-SetupLog ('batch package expand failed: ' + $_.Exception.Message)
+    }
+} else {
+    Write-SetupLog ('batch installer start; zip missing: ' + $batchZipPath + ' printers=' + $printers.Count)
+}
+foreach ($p in $printers) {
+    $printerName = [string]$p.name
+    $requestedDriverName = [string]$p.driverName
+    $driverName = [string]$p.driverName
+    $portName = [string]$p.portName
+    $hostName = [string]$p.hostName
+    $hostIp = [string]$p.hostIp
+    $portNumber = [int]$p.portNumber
+    $driverInfName = [string]$p.infName
+    $captMode = [int]$p.captMode
+    $addrMode = [string]$p.addrMode
+    $targetHost = $hostName
+    if ($addrMode -eq 'ip') {
+        $targetHost = $hostIp
+    } elseif ($addrMode -ne 'name') {
+        if (-not (Test-ServerReachable $targetHost $portNumber)) {
+            if (Test-ServerReachable $hostIp $portNumber) {
+                $targetHost = $hostIp
+            }
+        }
+    }
+    if ([string]$p.pkgFolder -ne '') {
+        $driverTempRoot = Join-Path -Path $batchTempRoot -ChildPath ([string]$p.pkgFolder)
+        $packageExpanded = $batchExpanded
+    } else {
+        # CAPT-class queue: no payload folder ships in the batch package.
+        $driverTempRoot = Join-Path -Path $batchTempRoot -ChildPath 'pkg_absent'
+        $packageExpanded = $false
+    }
+    Write-SetupLog ('install begin: ' + $printerName)
+    try {
+        if (-not (Ensure-PrinterPort $portName $targetHost $portNumber)) {
+            Write-SetupLog ('port creation failed: ' + $portName)
+            throw ($createPortError + $portName)
+        }
+        Write-SetupLog ('port ready: ' + $portName)
+        $driverExists = Get-InstalledDriver $driverName
+        if ($driverExists) { $driverName = $driverExists.Name }
+        if ((-not $driverExists) -and ($captMode -eq 1)) {
+            # CAPT-class printer: vendor CAPT driver rejects standard TCP/IP
+            # RAW ports; install an inbox class driver instead.
+            $classCandidates = @('Microsoft PS Class Driver', 'Microsoft PCL6 Class Driver', 'MS Publisher Imagesetter')
+            foreach ($candidateName in $classCandidates) {
+                $candidate = Get-InstalledDriver $candidateName
+                if (-not $candidate) {
+                    if (Test-Command 'Add-PrinterDriver') {
+                        try {
+                            Add-PrinterDriver -Name $candidateName -ErrorAction Stop
+                            $candidate = Get-InstalledDriver $candidateName
+                        } catch { }
+                    }
+                    if (-not $candidate) {
+                        $ntprint = Join-Path -Path $env:WINDIR -ChildPath 'inf\ntprint.inf'
+                        $prndrvr = Get-PrintingAdminScript 'prndrvr.vbs'
+                        if ((Test-Path -LiteralPath $ntprint) -and $prndrvr) {
+                            $drvArgs = @('//nologo', $prndrvr, '-ad', '-m', $candidateName, '-i', $ntprint)
+                            $drvProcess = Start-Process -FilePath 'cscript.exe' -ArgumentList $drvArgs -PassThru -Wait -WindowStyle Hidden
+                            if ($drvProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 800 }
+                            $candidate = Get-InstalledDriver $candidateName
+                        }
+                    }
+                }
+                if ($candidate) { $driverName = $candidate.Name; $driverExists = $candidate; break }
+            }
+        }
+        if ((-not $driverExists) -and $packageExpanded) {
+            try {
+                $installedDriver = Install-DriverPackage $driverTempRoot $driverInfName $requestedDriverName
+                if ($installedDriver) {
+                    $driverExists = Get-InstalledDriver $installedDriver.Name
+                    if ($driverExists) { $driverName = $driverExists.Name }
+                } else {
+                    Write-SetupLog ('no INF in ' + $driverTempRoot + ' staged a driver matching ' + $requestedDriverName)
+                }
+            } catch {
+                Write-SetupLog ('driver package install failed: ' + $_.Exception.Message)
+            }
+        }
+        $queueCreated = $false
+        if ($driverExists) {
+            $queueCreated = Ensure-PrinterQueue $printerName $driverName $portName
+            Write-SetupLog ('queue create: driver=' + $driverName + ' port=' + $portName + ' result=' + $queueCreated)
+        } else {
+            Write-SetupLog ('no driver available; queue creation skipped')
+        }
+        if ((-not $queueCreated) -and $packageExpanded) {
+            $modelNames = @()
+            foreach ($candidateName in @($driverName, $requestedDriverName)) {
+                if (($null -ne $candidateName) -and ([string]$candidateName).Trim() -ne '' -and ($modelNames -notcontains $candidateName)) {
+                    $modelNames += $candidateName
+                }
+            }
+            try {
+                $installedPrinter = Install-PrinterPackage $driverTempRoot $driverInfName $modelNames $printerName $portName
+                if ($installedPrinter) { $queueCreated = $true }
+            } catch {
+            }
+        }
+        # Apply the server's printing preferences (DEVMODE, forms and
+        # vendor-private driver data) to the freshly created queue.
+        if ($packageExpanded) {
+            try {
+                $devmodePath = Join-Path -Path $driverTempRoot -ChildPath 'printer_devmode.bin'
+                $formsPath = Join-Path -Path $driverTempRoot -ChildPath 'printer_forms.bin'
+                $driverDataPath = Join-Path -Path $driverTempRoot -ChildPath 'printer_driverdata.bin'
+                if (Test-Path -LiteralPath $devmodePath) {
+                    if (Get-InstalledPrinter $printerName) {
+                        Apply-PrinterDevmode $printerName $devmodePath $formsPath $driverDataPath
+                    } else {
+                        Write-SetupLog 'devmode skipped: queue not present'
+                    }
+                }
+            } catch {
+                Write-SetupLog ('devmode step failed: ' + $_.Exception.Message)
+            }
+        }
+    } catch {
+        Write-SetupLog ('install failed: ' + $printerName + ' - ' + $_.Exception.Message)
+    }
+    $printerInstalled = Get-InstalledPrinter $printerName
+    if ($printerInstalled) { $okNames += $printerName } else { $failNames += $printerName }
+    Write-SetupLog ('install done: ' + $printerName + ' ok=' + [bool]$printerInstalled)
+}
+if (Test-Path -LiteralPath $batchTempRoot) {
+    try { Remove-Item -LiteralPath $batchTempRoot -Recurse -Force } catch {}
+}
+try {
+    $shell = New-Object -ComObject Shell.Application
+    $shell.Open('shell:PrintersFolder')
+} catch {
+    Start-Process explorer.exe -ArgumentList 'shell:PrintersFolder'
+}
+Write-SetupLog ('batch summary: ok=' + $okNames.Count + ' failed=' + $failNames.Count)
+$summaryMessage = ($multiBody -f $okNames.Count, $failNames.Count)
+if ($failNames.Count -gt 0) {
+    $summaryMessage += ($multiFailPrefix + ($failNames -join ', '))
+}
+[System.Windows.Forms.MessageBox]::Show(
+    $summaryMessage,
+    $multiTitle,
+    [System.Windows.Forms.MessageBoxButtons]::OK,
+    [System.Windows.Forms.MessageBoxIcon]::Information
+) | Out-Null
+if ($okNames.Count -eq 0) {
+    Start-Process rundll32.exe -ArgumentList 'printui.dll,PrintUIEntry /il'
+}
+)PS";
+
+    std::wstring psScript = psScriptTemplate;
+    psScript = ReplaceAll(psScript, L"__PRINTERS_LIST__", printerList);
+    psScript = ReplaceAll(psScript, L"__BATCH_ZIP_NAME__", L"PrtEasyServer-Batch.zip");
+    psScript = ReplaceAll(psScript, L"__INSTALLER_MULTI_TITLE__", escapePsLiteral(localizer.Get(L"installer_multi_title")));
+    psScript = ReplaceAll(psScript, L"__INSTALLER_MULTI_BODY__", escapePsLiteral(localizer.Get(L"installer_multi_body")));
+    psScript = ReplaceAll(psScript, L"__INSTALLER_MULTI_FAIL__", escapePsLiteral(localizer.Get(L"installer_multi_fail")));
+    psScript = ReplaceAll(psScript, L"__INSTALLER_ERROR_CREATE_PORT__", escapePsLiteral(localizer.Get(L"installer_error_create_port")));
+
+    std::wostringstream batch;
+    batch << L"@echo off\r\n";
+    // Same console-codepage rationale as the single-printer installer: the
+    // embedded PowerShell payload is UTF-8, so switch the console first.
+    batch << L"chcp 65001 >nul\r\n";
+    batch << L"rem " << kAppDisplayName << L" batch installer\r\n";
+    batch << L"setlocal\r\n\r\n";
+    batch << L"set \"SCRIPT_DIR=%~dp0\"\r\n";
+    batch << L"set \"SELF=%~f0\"\r\n";
+    batch << L"set \"PS1OUT=%TEMP%\\PrtEasyServer_Batch_%RANDOM%_%RANDOM%.ps1\"\r\n\r\n";
+    // Self-elevation: printer/port installation requires administrator
+    // rights; relaunch this same script through the UAC prompt when needed.
+    batch << L"net session >nul 2>&1\r\n";
+    batch << L"if not \"%errorlevel%\"==\"0\" (\r\n";
+    batch << L"    echo " << localizer.Get(L"installer_request_admin") << L"\r\n";
+    batch << L"    powershell.exe -NoProfile -Command \"Start-Process -FilePath '%SELF%' -Verb RunAs\"\r\n";
+    batch << L"    if errorlevel 1 (\r\n";
+    batch << L"        echo " << localizer.Get(L"installer_elevation_cancelled") << L"\r\n";
+    batch << L"        pause\r\n";
+    batch << L"    )\r\n";
+    batch << L"    exit /b 0\r\n";
+    batch << L")\r\n\r\n";
+    batch << L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$prefix = '#PS1# '; $lines = [System.IO.File]::ReadAllLines($env:SELF, [System.Text.Encoding]::UTF8); $ps = foreach ($line in $lines) { if ($line.StartsWith($prefix)) { $line.Substring($prefix.Length) } }; $utf8Bom = New-Object System.Text.UTF8Encoding -ArgumentList $true; [System.IO.File]::WriteAllLines($env:PS1OUT, [string[]]$ps, $utf8Bom)\"\r\n";
+    batch << L"if errorlevel 1 (\r\n";
+    batch << L"    echo " << localizer.Get(L"installer_extract_script_failed") << L"\r\n";
+    batch << L"    pause\r\n";
+    batch << L"    exit /b 1\r\n";
+    batch << L")\r\n\r\n";
+    batch << L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%PS1OUT%\"\r\n";
+    batch << L"set \"ERR=%ERRORLEVEL%\"\r\n\r\n";
+    batch << L"del \"%PS1OUT%\" >nul 2>nul\r\n\r\n";
+    batch << L"if not \"%ERR%\"==\"0\" (\r\n";
+    batch << L"    echo " << localizer.Get(L"installer_batch_failed") << L"\r\n";
+    batch << L"    pause\r\n";
+    batch << L"    exit /b %ERR%\r\n";
+    batch << L")\r\n\r\n";
+    batch << L"endlocal\r\n";
+    batch << L"exit /b 0\r\n\r\n";
+    batch << L"# POWERSHELL_START - plain UTF-8 PowerShell lines follow\r\n";
+
+    std::wistringstream lines(psScript);
+    std::wstring line;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == L'\r') {
+            line.pop_back();
+        }
+        batch << L"#PS1# " << line << L"\r\n";
+    }
+
+    return batch.str();
+}
+
 std::string PrinterServer::RenderWebPage() const {
     const AppConfig config = GetConfigCopy();
     LocalizationManager localizer;
@@ -3867,6 +4630,12 @@ std::string PrinterServer::RenderWebPage() const {
     const std::string rawPortLabel = HtmlEscape(WideToUtf8(localizer.Get(L"web_raw_port")));
     const std::string downloadSetupLabel = HtmlEscape(WideToUtf8(localizer.Get(L"web_download_setup")));
     const std::string downloadDriverLabel = HtmlEscape(WideToUtf8(localizer.Get(L"web_download_driver")));
+    const std::string batchHeading = HtmlEscape(WideToUtf8(localizer.Get(L"web_batch_heading")));
+    const std::string batchHint = HtmlEscape(WideToUtf8(localizer.Get(L"web_batch_hint")));
+    const std::string selectAllLabel = HtmlEscape(WideToUtf8(localizer.Get(L"web_select_all")));
+    const std::wstring batchSelectedTemplate = localizer.Get(L"web_batch_selected");
+    const std::string batchDownloadSetupLabel = HtmlEscape(WideToUtf8(localizer.Get(L"web_batch_download_setup")));
+    const std::string batchDownloadDriverLabel = HtmlEscape(WideToUtf8(localizer.Get(L"web_batch_download_driver")));
     const std::string footerNote = HtmlEscape(WideToUtf8(localizer.Get(L"web_footer_note")));
     const std::string emptyTitle = HtmlEscape(WideToUtf8(localizer.Get(L"web_empty_title")));
     const std::string emptyBody = HtmlEscape(WideToUtf8(localizer.Get(L"web_empty_body")));
@@ -3882,7 +4651,7 @@ std::string PrinterServer::RenderWebPage() const {
         for (const WebPrinterEntry& entry : entries) {
             const std::wstring badgeText = FormatString(localizer.Get(L"web_printer_badge").c_str(), entry.index);
             cards << "<section class=\"card\">";
-            cards << "<div class=\"badge\">" << HtmlEscape(WideToUtf8(badgeText)) << "</div>";
+            cards << "<div class=\"badge\"><label class=\"pick\"><input type=\"checkbox\" class=\"pick-check\" value=\"" << entry.index << "\" checked><span>" << HtmlEscape(WideToUtf8(badgeText)) << "</span></label></div>";
             cards << "<h2>" << HtmlEscape(WideToUtf8(entry.printerName)) << "</h2>";
             cards << "<p class=\"raw-line\"><strong>" << rawPortLabel << ":</strong> <span class=\"pill-inline\">" << entry.port << "</span></p>";
             if (entry.captClass) {
@@ -3928,11 +4697,17 @@ std::string PrinterServer::RenderWebPage() const {
             "a{color:#0f6c8b;}"
             ".button-link{display:flex;justify-content:center;align-items:center;text-decoration:none;font-weight:700;padding:14px 16px;border-radius:14px;background:#267848;color:#fff;box-sizing:border-box;}"
             ".button-link.secondary{background:#4ca067;}"
+            ".button-link.disabled{opacity:.45;pointer-events:none;}"
             ".actions{display:grid;gap:10px;margin-top:16px;}"
+            ".batch-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px;}"
+            ".pick{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:700;}"
+            ".pick input,.pick-all input{width:17px;height:17px;accent-color:#267848;cursor:pointer;}"
+            ".pick-all{display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:700;color:#14533d;}"
+            ".batch-count{color:#527060;font-weight:600;}"
             ".footer{padding:18px 4px 0;color:#4f6d5e;font-size:15px;line-height:1.9;}"
             ".footer p{margin:0 0 4px;}"
             ".footer a{color:#0f6c8b;text-decoration:underline;font-weight:600;}"
-            "@media (max-width:720px){.page{padding:12px 12px 24px;}.hero{padding:22px 20px;}.hero h1{font-size:40px;}.grid{grid-template-columns:1fr;}}"
+            "@media (max-width:720px){.page{padding:12px 12px 24px;}.hero{padding:22px 20px;}.hero h1{font-size:40px;}.grid{grid-template-columns:1fr;}.batch-actions{grid-template-columns:1fr;}}"
             "</style></head><body><main class=\"page\">";
     html << "<section class=\"hero\"><div class=\"badge\">" << eyebrow << "</div><h1>" << heading << "</h1>";
     html << "<p>" << introServerPrefix << " <span class=\"pill-inline\">" << hostName << "</span> " << introServerSuffix << "</p>";
@@ -3946,6 +4721,42 @@ std::string PrinterServer::RenderWebPage() const {
     html << "<span class=\"summary-pill\">" << countLabel << ": " << entries.size() << "</span>";
     html << "</div>";
     html << "</section>";
+    if (!entries.empty()) {
+        // Batch download bar: tick printers (or select all), grab one BAT and
+        // one merged driver ZIP, and the client installs every selected
+        // printer in one go.
+        html << "<section class=\"card\" style=\"margin-bottom:18px\">";
+        html << "<h2>" << batchHeading << "</h2>";
+        html << "<p>" << batchHint << "</p>";
+        html << "<div class=\"batch-actions\">";
+        html << "<a class=\"button-link\" id=\"batch-bat\" href=\"#\">" << batchDownloadSetupLabel << "</a>";
+        html << "<a class=\"button-link secondary\" id=\"batch-driver\" href=\"#\">" << batchDownloadDriverLabel << "</a>";
+        html << "</div>";
+        html << "<p style=\"margin-top:12px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;\">"
+             << "<label class=\"pick-all\"><input type=\"checkbox\" id=\"select-all\" checked><span>" << selectAllLabel << "</span></label>"
+             << "<span class=\"batch-count\" id=\"batch-count\"></span></p>";
+        html << "<script>"
+             << "(function(){"
+             << "var boxes=document.querySelectorAll('input.pick-check');"
+             << "var all=document.getElementById('select-all');"
+             << "var bat=document.getElementById('batch-bat');"
+             << "var drv=document.getElementById('batch-driver');"
+             << "var count=document.getElementById('batch-count');"
+             << "var tpl=" << HtmlEscape(WideToUtf8(JsonEscape(batchSelectedTemplate))) << ";"
+             << "function ids(){var a=[];boxes.forEach(function(b){if(b.checked)a.push(b.value);});return a.join(',');}"
+             << "function refresh(){"
+             << "var v=ids();var n=0;boxes.forEach(function(b){if(b.checked)n++;});"
+             << "if(count)count.textContent=tpl.replace('{0}',n);"
+             << "if(v===''){bat.classList.add('disabled');drv.classList.add('disabled');bat.removeAttribute('href');drv.removeAttribute('href');}"
+             << "else{bat.href='/download/batch/'+v+'.bat';drv.href='/driver/batch/'+v+'.zip';bat.classList.remove('disabled');drv.classList.remove('disabled');}"
+             << "}"
+             << "boxes.forEach(function(b){b.addEventListener('change',refresh);});"
+             << "all.addEventListener('change',function(){boxes.forEach(function(b){b.checked=all.checked;});refresh();});"
+             << "refresh();"
+             << "})();"
+             << "</script>";
+        html << "</section>";
+    }
     html << "<section class=\"grid\">" << cards.str() << "</section>";
     if (!entries.empty()) {
         html << "<section class=\"card\" style=\"margin-top:18px\">";

@@ -72,6 +72,15 @@ bool DeleteDirectoryTree(const std::wstring& path);
 bool CopyFileOverwrite(const std::wstring& sourcePath, const std::wstring& destPath);
 std::vector<std::wstring> EnumerateFilesRecursive(const std::wstring& rootPath);
 bool WriteZipArchiveForDirectory(const std::wstring& sourceDirectory, const std::wstring& zipPath, std::wstring* errorText = nullptr);
+// Merges existing ZIP archives (as produced by WriteZipArchiveForDirectory,
+// but any stored/deflate entries the local headers describe correctly work
+// too) into one archive. Every entry of source zip N is re-emitted with the
+// given name prefix (e.g. "pkg_0/"), so multiple driver packages can ship as
+// one download with per-printer sub folders. Entries are copied verbatim —
+// CRCs and sizes stay valid, no recompression.
+bool MergeZipArchives(const std::vector<std::pair<std::wstring, std::wstring>>& sources,
+                      const std::wstring& zipPath,
+                      std::wstring* errorText = nullptr);
 std::wstring ReadUtf8File(const std::wstring& path);
 bool WriteUtf8File(const std::wstring& path, const std::string& content, bool withBom = false);
 std::wstring CurrentTimestamp();

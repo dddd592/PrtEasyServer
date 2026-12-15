@@ -104,6 +104,15 @@ private:
     int GetWebPort() const;
     std::vector<WebPrinterEntry> BuildWebEntries() const;
     std::wstring BuildInstallerBatchContent(const WebPrinterEntry& entry) const;
+    // Multi-printer installer: one BAT that installs every selected queue in
+    // sequence, expecting the merged batch ZIP (pkg_<n>/ sub folders) next to
+    // itself. Entries keep their own driver/port/devmode/addrMode settings.
+    std::wstring BuildBatchInstallerBatchContent(const std::vector<WebPrinterEntry>& entries) const;
+    // Merged driver archive for the batch installer: pkg_<n>/ sub folder per
+    // selected (non-CAPT) printer inside a single PrtEasyServer-Batch.zip.
+    bool BuildBatchDriverArchive(const std::vector<WebPrinterEntry>& entries,
+                                 const std::wstring& zipPath,
+                                 std::wstring* errorText);
     std::string RenderWebPage() const;
 
     void RawAcceptLoop(ListenerContext* listener);
