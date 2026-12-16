@@ -2,7 +2,7 @@
 
 Native C++ Windows RAW 9100 Network Print Server and TCP/IP Printer Server for local USB printers and Windows-installed printers.
 
-[![Releases](https://img.shields.io/badge/Releases-v2.3.0.0-blue)](https://github.com/dddd592/PrtEasyServer/releases) | [Upstream](https://github.com/Terence0816/Windows-PrtEasyServer) | [MIT License](./LICENSE)
+[![Releases](https://img.shields.io/badge/Releases-v2.4.0.0-blue)](https://github.com/dddd592/PrtEasyServer/releases) | [Upstream](https://github.com/Terence0816/Windows-PrtEasyServer) | [MIT License](./LICENSE)
 
 English | [繁體中文](#zh-tw) | [简体中文](#zh-cn)
 
@@ -181,6 +181,14 @@ its complete source code. PDFium avoids that entirely.
 
 ## Version History
 
+### v2.4.0.0 (this fork)
+
+- **Batch install** — the setup page now lets you tick individual printers (or select all) and download one setup BAT plus one merged driver package that installs every selected printer in one run. The merged ZIP keeps each printer in its own `pkg_<n>/` folder, and the installer reports a single success/failure summary at the end.
+- **Per-printer connection mode** — each queue can be set to connect by IP address, by computer name, or automatic (probe the name, fall back to IP); the generated BAT honours the chosen mode.
+- **Form synchronisation** — the client-side helper now removes forms that no longer exist on the server, while protecting built-in forms, driver-referenced forms, and forms it cannot account for. Driver packages are rebuilt when the helper EXE changes, so clients always receive the current applier.
+- **Driver packages stored under `packages/`** to keep the install directory tidy; existing packages are migrated automatically on startup.
+- **Version bumped to 2.4.0.** Fixed a long-standing issue where `VS_VERSION_INFO` was compiled as a string-named resource and Windows never reported a file version; the built EXE now exposes 2.4.0.0 correctly.
+
 ### v2.3.0.0 (this fork)
 
 - Canon CAPT-class printers are detected and handled end to end: driver
@@ -335,7 +343,7 @@ The screenshots below show a Japanese UI created by manually adding a custom `jp
 
 ## Download
 
-- **This fork (v2.3.0.0, ready-to-run x64 package with PDFium + GhostPDL):** [Releases](https://github.com/dddd592/PrtEasyServer/releases) — or build from source with `build-windows10.cmd` (see [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)).
+- **This fork (v2.4.0.0, ready-to-run x64 package with PDFium + GhostPDL):** [Releases](https://github.com/dddd592/PrtEasyServer/releases) — or build from source with `build-windows10.cmd` (see [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)).
 - Upstream releases: [Terence0816/Windows-PrtEasyServer Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
 
 ### Deploying to another PC
@@ -393,6 +401,14 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 - **內建簡體中文介面**、UTF-8 記錄檔輪轉、XPS/OpenXPS 封包透過 Windows XPS 列印 API 提交。
 
 ## 版本更新紀錄
+
+### v2.4.0.0（本分支）
+
+- **批次安裝**：設定網頁可勾選個別印表機（或全選），下載一份安裝 BAT 與一份合併驅動程式封裝，執行一次即安裝所有勾選的印表機。合併 ZIP 內每台印表機置於獨立 `pkg_<n>/` 資料夾，安裝結束統一顯示成功／失敗摘要。
+- **每台印表機連線方式**：各佇列可選擇以 IP 位址、電腦名稱或自動（先探測名稱，失敗回退 IP）連線，安裝 BAT 會依設定採用對應方式。
+- **表單同步**：用戶端助手會移除伺服器端已不存在的表單，同時保護內建表單、驅動引用的表單及來源不明的表單。助手 EXE 更新時會重建驅動封裝，確保用戶端永遠取得最新版。
+- **驅動封裝收納至 `packages/` 子目錄**，保持安裝目錄整潔；舊封裝在啟動時自動遷移。
+- **版本號調升至 2.4.0**：修正 `VS_VERSION_INFO` 過去被編譯為字串名稱資源、導致 Windows 從不顯示檔案版本的問題；現在 EXE 可正確顯示 2.4.0.0。
 
 ### v2.3.0.0（本分支）
 
@@ -515,7 +531,7 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 
 ## 下載
 
-- **本分支（v2.3.0.0，免編譯 x64 完整包，內含 PDFium + GhostPDL）：** [Releases 頁面](https://github.com/dddd592/PrtEasyServer/releases) — 或以 `build-windows10.cmd` 自原始碼編譯（見 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
+- **本分支（v2.4.0.0，免編譯 x64 完整包，內含 PDFium + GhostPDL）：** [Releases 頁面](https://github.com/dddd592/PrtEasyServer/releases) — 或以 `build-windows10.cmd` 自原始碼編譯（見 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
 - 上游發行版：[Terence0816/Windows-PrtEasyServer Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
 
 ### 部署到其他電腦
@@ -572,6 +588,14 @@ PrtEasyServer 现已改为原生 C++ 版本，是一个 Windows RAW 9100 网络�
 - **内置简体中文界面**、UTF-8 日志文件轮转、XPS/OpenXPS 数据包通过 Windows XPS 打印 API 提交。
 
 ## 版本更新记录
+
+### v2.4.0.0（本分支）
+
+- **批量安装**：设置网页可勾选单台打印机（或全选），下载一份安装 BAT 与一份合并驱动程序封装，运行一次即安装所有勾选的打印机。合并 ZIP 内每台打印机置于独立 `pkg_<n>/` 子目录，安装结束统一显示成功／失败汇总。
+- **每台打印机连接方式**：各队列可选择以 IP 地址、计算机名称或自动（先探测名称，失败回退 IP）连接，安装 BAT 会按设置采用对应方式。
+- **表单同步**：客户端助手会移除服务器端已不存在的表单，同时保护内置表单、驱动引用的表单及来源不明的表单。助手 EXE 更新时会重建驱动包，确保客户端始终拿到最新版。
+- **驱动包收纳至 `packages/` 子目录**，保持安装目录整洁；旧包在启动时自动迁移。
+- **版本号调升至 2.4.0**：修复 `VS_VERSION_INFO` 过去被编译为字符串名称资源、导致 Windows 从不显示文件版本的问题；现在 EXE 可正确显示 2.4.0.0。
 
 ### v2.3.0.0（本分支）
 
@@ -694,7 +718,7 @@ PrtEasyServer 现已改为原生 C++ 版本，是一个 Windows RAW 9100 网络�
 
 ## 下载
 
-- **本分支（v2.3.0.0，免编译 x64 完整包，内含 PDFium + GhostPDL）：** [Releases 页面](https://github.com/dddd592/PrtEasyServer/releases) — 或以 `build-windows10.cmd` 从源代码编译（见 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
+- **本分支（v2.4.0.0，免编译 x64 完整包，内含 PDFium + GhostPDL）：** [Releases 页面](https://github.com/dddd592/PrtEasyServer/releases) — 或以 `build-windows10.cmd` 从源代码编译（见 [BUILDING-WINDOWS10.md](./BUILDING-WINDOWS10.md)）。
 - 上游发行版：[Terence0816/Windows-PrtEasyServer Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
 
 ### 部署到其他电脑
