@@ -1,11 +1,63 @@
 #include "main_window.h"
 #include "app_constants.h"
+#include "config.h"
+#include "localization.h"
 
 #pragma comment(linker, \
     "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
     "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
+namespace {
+
+// Printer driver installation and queue management require administrator
+// rights. Returns true when the current process token is elevated.
+bool IsProcessElevated() {
+    BOOL elevated = FALSE;
+    HANDLE token = nullptr;
+    if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        DWORD value = 0;
+        DWORD returned = 0;
+        if (::GetTokenInformation(token, TokenElevation, &value, sizeof(value), &returned)) {
+            elevated = value != 0;
+        }
+        ::CloseHandle(token);
+    }
+    return elevated != FALSE;
+}
+
+}  // namespace
+
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int showCommand) {
+    const std::wstring args = commandLine ? commandLine : L"";
+    const bool autoStart = args.find(L"--autostart") != std::wstring::npos;
+
+    // Elevation prompt: installing printer drivers and creating printer ports
+    // need administrator rights, so offer to relaunch elevated on startup.
+    // Skipped when an instance is already running (the mutex guard below will
+    // handle that) and for unattended --autostart launches, which must not
+    // block on dialogs or the UAC prompt.
+    if (!autoStart &&
+        ::FindWindowW(L"PrtEasyServerMainWindow", nullptr) == nullptr &&
+        !IsProcessElevated()) {
+        LocalizationManager localizer;
+        localizer.Initialize(ConfigStore().Load().language);
+        const std::wstring title = localizer.Get(L"elevation_prompt_title");
+        const std::wstring text = localizer.Get(L"elevation_prompt_text");
+        if (::MessageBoxW(nullptr, text.c_str(), title.c_str(), MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            wchar_t exePath[MAX_PATH]{};
+            ::GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            const HINSTANCE result = ::ShellExecuteW(nullptr, L"runas", exePath,
+                                                     args.c_str(), nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(result) > 32) {
+                // The elevated copy is starting; exit this instance quietly.
+                // The single-instance mutex is intentionally not taken yet, so
+                // the elevated copy cannot race against a still-running copy.
+                return 0;
+            }
+            // UAC declined or failed: fall through and keep running unprivileged.
+        }
+    }
+
     // Single-instance guard: a second copy would only fail later with a
     // confusing "bind RAW port failed" error because the first instance
     // already owns the ports (SO_EXCLUSIVEADDRUSE). Fail fast instead.
@@ -23,9 +75,6 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int sho
     controls.dwSize = sizeof(controls);
     controls.dwICC = ICC_WIN95_CLASSES | ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_LINK_CLASS;
     ::InitCommonControlsEx(&controls);
-
-    const std::wstring args = commandLine ? commandLine : L"";
-    const bool autoStart = args.find(L"--autostart") != std::wstring::npos;
 
     MainWindow window(instance, autoStart);
     if (!window.Create()) {
