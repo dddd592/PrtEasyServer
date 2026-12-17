@@ -4608,6 +4608,11 @@ std::string PrinterServer::RenderWebPage() const {
     const bool simplifiedChinese = (localizer.GetCurrentLanguage() == L"zh-cn");
     const std::string htmlLang = traditionalChinese ? "zh-Hant" : (simplifiedChinese ? "zh-Hans" : "en");
     const std::wstring hostNameWide = GetComputerNameShort();
+    const std::wstring activeNameWide = GetActiveComputerNameShort();
+    // A rename that has not been activated by a reboot yet: the configured
+    // name (registry / Windows Settings) differs from the active one. The
+    // page shows the new name, but clients cannot resolve it until restart.
+    const bool renamePending = ToLowerCopy(hostNameWide) != ToLowerCopy(activeNameWide);
     const std::wstring hostIpWide = GetLocalIPv4Address();
     const int webPort = GetWebPort();
     const std::wstring webEntryWide = webPort == 80 ? hostIpWide : (hostIpWide + L":" + std::to_wstring(webPort));
@@ -4715,6 +4720,9 @@ std::string PrinterServer::RenderWebPage() const {
     html << "<p>" << introFolder << "</p>";
     html << "<p>" << manualPrefix << " <span class=\"pill-inline\">" << hostName << "</span> " << manualOr << " <span class=\"pill-inline\">" << hostIp << "</span></p>";
     html << "<p>" << manualRecommend << "</p>";
+    if (renamePending) {
+        html << "<p>" << HtmlEscape(WideToUtf8(localizer.Get(L"web_rename_pending"))) << "</p>";
+    }
     html << "<div class=\"summary-row\">";
     html << "<span class=\"summary-pill\">" << serverHostLabel << ": " << hostName << "</span>";
     html << "<span class=\"summary-pill\">" << accessLabel << ": " << webEntry << "</span>";

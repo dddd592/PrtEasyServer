@@ -951,13 +951,38 @@ std::wstring GetEnvVar(const wchar_t* name) {
     return value;
 }
 
-std::wstring GetComputerNameShort() {
+std::wstring GetActiveComputerNameShort() {
     wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
     DWORD size = _countof(buffer);
     if (::GetComputerNameW(buffer, &size)) {
         return buffer;
     }
     return L"localhost";
+}
+
+std::wstring GetComputerNameShort() {
+    // Prefer the configured (pending) computer name from the registry: it is
+    // what Windows Settings shows immediately after a rename, before the
+    // reboot that activates it. GetComputerNameW would keep reporting the
+    // old name until the machine restarts, which confused the web page and
+    // the generated installer scripts after a rename.
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                        L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+                        0, KEY_READ, &key) == ERROR_SUCCESS) {
+        wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD size = sizeof(buffer);
+        DWORD type = 0;
+        const LSTATUS status = ::RegQueryValueExW(key, L"ComputerName", nullptr, &type,
+                                                  reinterpret_cast<LPBYTE>(buffer), &size);
+        ::RegCloseKey(key);
+        if ((status == ERROR_SUCCESS) &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) &&
+            buffer[0] != L'\0') {
+            return buffer;
+        }
+    }
+    return GetActiveComputerNameShort();
 }
 
 std::wstring GetLocalIPv4Address() {

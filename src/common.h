@@ -92,6 +92,7 @@ bool RunPowerShellScript(const std::wstring& script, DWORD* exitCode = nullptr, 
 bool IsRunningAsAdmin();
 std::wstring GetEnvVar(const wchar_t* name);
 std::wstring GetComputerNameShort();
+std::wstring GetActiveComputerNameShort();
 std::wstring GetLocalIPv4Address();
 bool OpenUrlInBrowser(const std::wstring& url);
 std::wstring QuoteForPowerShell(const std::wstring& value);
