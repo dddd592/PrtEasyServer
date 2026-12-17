@@ -961,25 +961,33 @@ std::wstring GetActiveComputerNameShort() {
 }
 
 std::wstring GetComputerNameShort() {
-    // Prefer the configured (pending) computer name from the registry: it is
-    // what Windows Settings shows immediately after a rename, before the
-    // reboot that activates it. GetComputerNameW would keep reporting the
-    // old name until the machine restarts, which confused the web page and
-    // the generated installer scripts after a rename.
+    // Windows Settings displays the DNS hostname, which can differ from the
+    // NetBIOS name when a rename only updated one of the two stores (e.g. a
+    // partial rename leaves the DNS name new but the NetBIOS name old).
+    // Prefer the DNS hostname so the web page and the installer scripts show
+    // exactly the name the user sees in Settings — and the name DNS resolves.
+    wchar_t buffer[256] = {};
+    DWORD size = static_cast<DWORD>(_countof(buffer));
+    if (::GetComputerNameExW(ComputerNamePhysicalDnsHostname, buffer, &size) &&
+        buffer[0] != L'\0') {
+        return buffer;
+    }
+    // Next: the configured (pending) NetBIOS name from the registry — what a
+    // rename writes before the reboot that activates it.
     HKEY key = nullptr;
     if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                         L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
                         0, KEY_READ, &key) == ERROR_SUCCESS) {
-        wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
-        DWORD size = sizeof(buffer);
+        wchar_t netbios[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD valueSize = sizeof(netbios);
         DWORD type = 0;
         const LSTATUS status = ::RegQueryValueExW(key, L"ComputerName", nullptr, &type,
-                                                  reinterpret_cast<LPBYTE>(buffer), &size);
+                                                  reinterpret_cast<LPBYTE>(netbios), &valueSize);
         ::RegCloseKey(key);
         if ((status == ERROR_SUCCESS) &&
             (type == REG_SZ || type == REG_EXPAND_SZ) &&
-            buffer[0] != L'\0') {
-            return buffer;
+            netbios[0] != L'\0') {
+            return netbios;
         }
     }
     return GetActiveComputerNameShort();
