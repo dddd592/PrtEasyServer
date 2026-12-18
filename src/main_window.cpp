@@ -427,6 +427,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             RefreshComboBoxChrome(modeCombo_);
             RefreshComboBoxChrome(addrCombo_);
             RefreshComboBoxChrome(languageCombo_);
+            RefreshComboBoxChrome(logLevelCombo_);
             return 0;
         }
         case kMsgFinalizeUi: {
@@ -440,6 +441,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             RefreshComboBoxChrome(modeCombo_);
             RefreshComboBoxChrome(addrCombo_);
             RefreshComboBoxChrome(languageCombo_);
+            RefreshComboBoxChrome(logLevelCombo_);
             ::InvalidateRect(serverPage_, nullptr, TRUE);
             ::UpdateWindow(serverPage_);
             ::InvalidateRect(settingsPage_, nullptr, TRUE);
@@ -486,6 +488,11 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     break;
                 case IdApplyLanguageButton:
                     OnApplyLanguage();
+                    break;
+                case IdLogLevelCombo:
+                    if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        OnLogLevelChanged();
+                    }
                     break;
                 case IdAboutGithubLink:
                     if (HIWORD(wParam) == STN_CLICKED) {
@@ -755,6 +762,11 @@ void MainWindow::CreateSettingsPageControls() {
     applyLanguageButton_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                              0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdApplyLanguageButton), instance_, nullptr);
 
+    logLevelLabel_ = CreateLabel(settingsPage_, L"");
+    logLevelCombo_ = ::CreateWindowExW(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_NOINTEGRALHEIGHT | WS_VSCROLL,
+                                       0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdLogLevelCombo), instance_, nullptr);
+
     aboutFrame_ = CreateGroupBox(settingsPage_, L"");
     aboutTitleStatic_ = CreateLabel(settingsPage_, L"");
     aboutVersionStatic_ = CreateLabel(settingsPage_, L"");
@@ -768,7 +780,7 @@ void MainWindow::CreateSettingsPageControls() {
     aboutLegacy2Link_ = CreateLabel(settingsPage_, L"");
     aboutSummaryStatic_ = CreateLabel(settingsPage_, L"", SS_LEFT);
 
-    for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, enableLpdCheck_, lpdPortLabel_, lpdPortEdit_, enableMdnsCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_,
+    for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, enableLpdCheck_, lpdPortLabel_, lpdPortEdit_, enableMdnsCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_, logLevelLabel_, logLevelCombo_,
                          aboutFrame_, aboutTitleStatic_, aboutVersionStatic_, aboutGithubLabelStatic_,
                          aboutGithubLink_, aboutLegacyHeaderStatic_, aboutLegacyUrlStatic_, aboutLegacy2Link_, aboutSummaryStatic_}) {
         ApplyFont(control);
@@ -785,6 +797,10 @@ void MainWindow::CreateSettingsPageControls() {
     ::SendMessageW(languageCombo_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 22);
     ::SendMessageW(languageCombo_, CB_SETITEMHEIGHT, 0, 18);
     ::SendMessageW(languageCombo_, CB_SETDROPPEDWIDTH, 220, 0);
+    ::SendMessageW(logLevelCombo_, CB_SETMINVISIBLE, 6, 0);
+    ::SendMessageW(logLevelCombo_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 22);
+    ::SendMessageW(logLevelCombo_, CB_SETITEMHEIGHT, 0, 18);
+    ::SendMessageW(logLevelCombo_, CB_SETDROPPEDWIDTH, 220, 0);
 }
 
 void MainWindow::LayoutControls(int clientWidth, int clientHeight) {
@@ -862,12 +878,14 @@ void MainWindow::LayoutSettingsPage(int width, int height) {
     ::MoveWindow(lpdPortEdit_, margin + 110, 90, 90, 24, TRUE);
     ::MoveWindow(enableMdnsCheck_, margin, 120, width - margin * 2, 24, TRUE);
 
-    ::MoveWindow(languageFrame_, 0, 162, width, 90, TRUE);
+    ::MoveWindow(languageFrame_, 0, 162, width, 132, TRUE);
     ::MoveWindow(languageLabel_, margin, 196, 150, 20, TRUE);
     ::MoveWindow(languageCombo_, margin + 160, 192, 220, 140, TRUE);
     ::MoveWindow(applyLanguageButton_, margin + 392, 190, 120, 30, TRUE);
+    ::MoveWindow(logLevelLabel_, margin, 238, 150, 20, TRUE);
+    ::MoveWindow(logLevelCombo_, margin + 160, 234, 220, 140, TRUE);
 
-    const int aboutTop = 262;
+    const int aboutTop = 302;
     const int aboutFrameHeight = std::min(340, std::max(250, height - aboutTop - 12));
     ::MoveWindow(aboutFrame_, 0, aboutTop, width, aboutFrameHeight, TRUE);
     const int aboutLeft = margin + 6;
@@ -964,7 +982,9 @@ void MainWindow::ApplyTranslations() {
             : L"这是一个轻量级 TCP/IP 打印服务器，可将本机 Windows 打印机转换为网络 IP 打印机。")
         : L"This is a lightweight TCP/IP print server that turns a local Windows printer into an IP printer.");
 
+    ::SetWindowTextW(logLevelLabel_, localizer_.Get(L"label_log_level").c_str());
     PopulateLanguageCombo();
+    PopulateLogLevelCombo();
 }
 
 void MainWindow::PopulateLanguageCombo() {
@@ -1002,6 +1022,48 @@ void MainWindow::PopulateLanguageCombo() {
     RefreshComboBoxChrome(languageCombo_);
 }
 
+void MainWindow::PopulateLogLevelCombo() {
+    static const wchar_t* kValues[] = {L"concise", L"normal", L"verbose"};
+    static const wchar_t* kKeys[] = {L"log_level_concise", L"log_level_normal", L"log_level_verbose"};
+    logLevelValues_.clear();
+    ::SendMessageW(logLevelCombo_, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < 3; ++i) {
+        const std::wstring label = localizer_.Get(kKeys[i]);
+        const LRESULT index = ::SendMessageW(logLevelCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        if (index != CB_ERR) {
+            logLevelValues_.push_back(kValues[i]);
+        }
+    }
+
+    const std::wstring current = NormalizeLogLevel(server_.GetConfigCopy().logLevel);
+    for (std::size_t i = 0; i < logLevelValues_.size(); ++i) {
+        if (logLevelValues_[i] == current) {
+            ::SendMessageW(logLevelCombo_, CB_SETCURSEL, static_cast<WPARAM>(i), 0);
+            break;
+        }
+    }
+    RefreshComboBoxChrome(logLevelCombo_);
+}
+
+void MainWindow::OnLogLevelChanged() {
+    const LRESULT selection = ::SendMessageW(logLevelCombo_, CB_GETCURSEL, 0, 0);
+    if (selection == CB_ERR || selection < 0 || static_cast<std::size_t>(selection) >= logLevelValues_.size()) {
+        return;
+    }
+    bool ok = false;
+    std::wstring ignoredError;
+    AppConfig config = CollectConfigFromUi(&ok, &ignoredError);
+    if (!ok) {
+        config = server_.GetConfigCopy();
+    }
+    config.logLevel = logLevelValues_[static_cast<std::size_t>(selection)];
+    server_.UpdateConfig(config);
+    if (!server_.SaveConfig()) {
+        ::MessageBoxW(hwnd_, localizer_.Get(L"message_save_failed").c_str(),
+                      localizer_.Get(L"app_title").c_str(), MB_ICONERROR | MB_OK);
+    }
+}
+
 void MainWindow::UpdateTitle() {
     const std::wstring title = localizer_.Get(L"app_title");
     ::SetWindowTextW(hwnd_, title.c_str());
@@ -1035,6 +1097,7 @@ void MainWindow::LoadConfigIntoUi() {
     const AppConfig config = server_.GetConfigCopy();
     minimizeToTray_ = config.minimizeToTray;
     ::SendMessageW(minimizeToTrayCheck_, BM_SETCHECK, minimizeToTray_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    PopulateLogLevelCombo();
     UpdatePrinterListView(config.printers);
     SetEditText(webPortEdit_, std::to_wstring(config.webPort));
     ::SendMessageW(enableLpdCheck_, BM_SETCHECK, config.enableLpd ? BST_CHECKED : BST_UNCHECKED, 0);

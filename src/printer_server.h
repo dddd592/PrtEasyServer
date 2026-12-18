@@ -86,6 +86,15 @@ private:
     };
 
     void Log(const std::wstring& message) const;
+    // Log verbosity only shapes the on-screen list; AppendPersistentLogLine
+    // always records every line, so the file log stays complete for
+    // diagnosis no matter which UI level is selected.
+    // Essential outcomes/errors are shown at every level; Log() messages are
+    // hidden when the UI level is "concise"; LogVerbose() developer traces
+    // are shown only at "verbose".
+    void LogEssential(const std::wstring& message) const;
+    void LogVerbose(const std::wstring& message) const;
+    int UiLogOrder() const;
     std::wstring UiText(const std::wstring& english, const std::wstring& traditionalChinese) const;
     // In-flight worker accounting. Detached job threads touch members, the
     // log sink and the GDI stack, so Stop() must drain them before the
@@ -201,6 +210,10 @@ private:
     std::map<std::wstring, DriverProfile> driverProfiles_;
     std::function<void(const std::wstring&)> logCallback_;
     AppConfig config_;
+    // Snapshot of config_.logLevel as a small ordering (0 concise, 1 normal,
+    // 2 verbose) so Log()/LogVerbose() can gate the UI callback without
+    // taking configMutex_ (Log is called from many locks' critical sections).
+    std::atomic<int> uiLogOrder_{0};
     std::vector<std::unique_ptr<ListenerContext>> listeners_;
     SOCKET httpSocket_ = INVALID_SOCKET;
     std::thread httpThread_;

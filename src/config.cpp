@@ -74,6 +74,25 @@ std::wstring AddrModeDisplayName(const std::wstring& mode) {
     return L"AUTO";
 }
 
+// "concise" shows only outcomes and errors, "normal" additionally shows the
+// standard startup detail, "verbose" shows developer traces as well. The log
+// file always keeps every line; this only affects the on-screen list.
+std::wstring NormalizeLogLevel(const std::wstring& level) {
+    const std::wstring normalized = ToLowerCopy(Trim(level));
+    if (normalized == L"normal") return L"normal";
+    if (normalized == L"verbose") return L"verbose";
+    // Empty, missing or unrecognised values fall back to concise so freshly
+    // upgraded deployments get the quieter UI without any manual step.
+    return L"concise";
+}
+
+std::wstring LogLevelDisplayName(const std::wstring& level) {
+    const std::wstring normalized = NormalizeLogLevel(level);
+    if (normalized == L"normal") return L"NORMAL";
+    if (normalized == L"verbose") return L"VERBOSE";
+    return L"CONCISE";
+}
+
 int ConfigStore::ParseIntValue(const std::wstring& json, const std::wstring& key, int defaultValue) {
     const std::wregex pattern(L"\"" + EscapeRegex(key) + L"\"\\s*:\\s*(-?\\d+)", std::regex::icase);
     std::wsmatch match;
@@ -131,6 +150,8 @@ AppConfig ConfigStore::Load() const {
     if (Trim(config.language).empty()) {
         config.language = LocalizationManager::DetectDefaultLanguage();
     }
+    config.logLevel = NormalizeLogLevel(
+        ParseStringValue(json, L"log_level", config.logLevel));
     config.minimizeToTray = ParseBoolValue(json, L"minimize_to_tray", true);
     config.enableLpd = ParseBoolValue(json, L"enable_lpd", false);
     config.lpdPort = ParseIntValue(json, L"lpd_port", 515);
@@ -200,6 +221,7 @@ bool ConfigStore::Save(const AppConfig& config) const {
     output << L"  \"port\": " << first.port << L",\n";
     output << L"  \"web_port\": " << config.webPort << L",\n";
     output << L"  \"language\": \"" << JsonEscape(LocalizationManager::NormalizeLanguageCode(config.language)) << L"\",\n";
+    output << L"  \"log_level\": \"" << NormalizeLogLevel(config.logLevel) << L"\",\n";
     output << L"  \"minimize_to_tray\": " << (config.minimizeToTray ? L"true" : L"false") << L",\n";
     output << L"  \"enable_lpd\": " << (config.enableLpd ? L"true" : L"false") << L",\n";
     output << L"  \"lpd_port\": " << config.lpdPort << L",\n";

@@ -630,9 +630,14 @@ bool FindBestDriverStorePackage(const std::wstring& driverName,
 PrinterServer::PrinterServer(std::function<void(const std::wstring&)> logCallback)
     : logCallback_(std::move(logCallback)),
       config_(configStore_.Load()) {
-    // Route render-path step markers into the main log so a crash shows the
-    // exact stage it happened at.
-    SetRenderTraceSink([this](const std::wstring& message) { Log(message); });
+    // Sync the UI log level snapshot for the config loaded in the initializer
+    // (UpdateConfig only runs when the settings change later).
+    const std::wstring loadedLevel = NormalizeLogLevel(config_.logLevel);
+    uiLogOrder_.store(loadedLevel == L"verbose" ? 2 : (loadedLevel == L"normal" ? 1 : 0),
+                      std::memory_order_relaxed);
+    // Route render-path step markers into the main log (verbose UI level
+    // only) so a crash shows the exact stage it happened at.
+    SetRenderTraceSink([this](const std::wstring& message) { LogVerbose(message); });
     WSADATA wsaData{};
     ::WSAStartup(MAKEWORD(2, 2), &wsaData);
 }
@@ -805,6 +810,14 @@ AppConfig PrinterServer::GetConfigCopy() const {
 void PrinterServer::UpdateConfig(const AppConfig& config) {
     std::lock_guard<std::mutex> lock(configMutex_);
     config_ = config;
+    const std::wstring level = NormalizeLogLevel(config.logLevel);
+    if (level == L"verbose") {
+        uiLogOrder_.store(2, std::memory_order_relaxed);
+    } else if (level == L"normal") {
+        uiLogOrder_.store(1, std::memory_order_relaxed);
+    } else {
+        uiLogOrder_.store(0, std::memory_order_relaxed);
+    }
 }
 
 bool PrinterServer::SaveConfig() {
@@ -816,10 +829,29 @@ std::wstring PrinterServer::GetConfigPath() const {
     return configStore_.GetConfigPath();
 }
 
-void PrinterServer::Log(const std::wstring& message) const {
+int PrinterServer::UiLogOrder() const {
+    return uiLogOrder_.load(std::memory_order_relaxed);
+}
+
+void PrinterServer::LogEssential(const std::wstring& message) const {
     const std::wstring full = L"[" + CurrentTimestamp() + L"] " + message;
     AppendPersistentLogLine(full);
     if (logCallback_) {
+        logCallback_(full);
+    }
+}
+
+void PrinterServer::LogVerbose(const std::wstring& message) const {
+    AppendPersistentLogLine(L"[" + CurrentTimestamp() + L"] " + message);
+    if (logCallback_ && UiLogOrder() >= 2) {
+        logCallback_(L"[" + CurrentTimestamp() + L"] " + message);
+    }
+}
+
+void PrinterServer::Log(const std::wstring& message) const {
+    const std::wstring full = L"[" + CurrentTimestamp() + L"] " + message;
+    AppendPersistentLogLine(full);
+    if (logCallback_ && UiLogOrder() >= 1) {
         logCallback_(full);
     }
 }
@@ -982,9 +1014,9 @@ bool PrinterServer::EnsureFirewallPortRule(int port, const std::wstring& ruleNam
     std::wstring output;
     const bool ok = RunHiddenProcess(command, &exitCode, &output) && exitCode == 0;
     if (ok) {
-        Log(FormatString(UiText(L"Firewall rule ready: %s (TCP %d)",
-                                L"已建立防火牆規則: %s (TCP %d)").c_str(),
-                         ruleName.c_str(), port));
+        LogVerbose(FormatString(UiText(L"Firewall rule ready: %s (TCP %d)",
+                                       L"已建立防火牆規則: %s (TCP %d)").c_str(),
+                                ruleName.c_str(), port));
     } else {
         const std::wstring reason = Trim(output).empty() ? FormatLastErrorMessage() : Trim(output);
         Log(FormatString(UiText(L"Firewall rule failed: %s (TCP %d) - %s",
@@ -1019,6 +1051,9 @@ void PrinterServer::EnsureFirewallRules() const {
     if (lpdEnabled) {
         EnsureFirewallPortRule(lpdPort, FormatString(L"%s LPD %d", kAppDisplayName, lpdPort));
     }
+    Log(FormatString(UiText(L"Firewall rules ready (%u rules).",
+                            L"防火牆規則已就緒（共 %u 條）。").c_str(),
+                     static_cast<unsigned>(printers.size() + 1 + (lpdEnabled ? 1u : 0u))));
 }
 
 bool PrinterServer::Start() {
@@ -1049,12 +1084,15 @@ bool PrinterServer::Start() {
                 Log(FormatString(L"[AUTO] Driver probe failed for %s: %s (using conservative RENDER default).",
                                  printer.printerName.c_str(), probeError.c_str()));
             } else {
-                Log(FormatString(L"[AUTO] Driver profile for %s: %s",
-                                 printer.printerName.c_str(),
-                                 driver_probe::DescribeProfile(profile).c_str()));
+                LogVerbose(FormatString(L"[AUTO] Driver profile for %s: %s",
+                                        printer.printerName.c_str(),
+                                        driver_probe::DescribeProfile(profile).c_str()));
             }
             driverProfiles_[printer.printerName] = profile;
         }
+        Log(FormatString(UiText(L"Driver profiles ready (%u printers).",
+                                L"驅動檔案已就緒（%u 台印表機）。").c_str(),
+                         static_cast<unsigned>(printers.size())));
     }
 
     std::vector<int> ports;
@@ -1188,18 +1226,21 @@ bool PrinterServer::Start() {
     }
     for (const RawPortSummary& summary : rawSummaries) {
         if (summary.v6ok) {
-            Log(FormatString(UiText(L"Listening on RAW %d (IPv4+IPv6) for printer: %s",
-                                    L"已開始監聽 RAW %d（IPv4+IPv6），印表機: %s").c_str(),
-                             summary.port, summary.printerName.c_str()));
+            LogVerbose(FormatString(UiText(L"Listening on RAW %d (IPv4+IPv6) for printer: %s",
+                                           L"已開始監聽 RAW %d（IPv4+IPv6），印表機: %s").c_str(),
+                                    summary.port, summary.printerName.c_str()));
         } else {
-            Log(FormatString(UiText(L"Listening on RAW %d for printer: %s",
-                                    L"已開始監聽 RAW %d，印表機: %s").c_str(),
-                             summary.port, summary.printerName.c_str()));
+            LogVerbose(FormatString(UiText(L"Listening on RAW %d for printer: %s",
+                                           L"已開始監聽 RAW %d，印表機: %s").c_str(),
+                                    summary.port, summary.printerName.c_str()));
             Log(FormatString(UiText(L"IPv6 RAW listener unavailable on port %d; IPv4 still active.",
                                     L"連接埠 %d 的 IPv6 RAW 監聽不可用，IPv4 繼續服務。").c_str(),
                              summary.port));
         }
     }
+    Log(FormatString(UiText(L"RAW listeners ready (%u printers).",
+                            L"RAW 監聽已就緒（%u 台印表機）。").c_str(),
+                     static_cast<unsigned>(rawSummaries.size())));
 
     httpSocket_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (httpSocket_ != INVALID_SOCKET) {
@@ -1240,7 +1281,7 @@ bool PrinterServer::Start() {
             }
             // One concise line; the (IPv4+IPv6) tag doubles as the IPv6
             // success indicator instead of a separate log line.
-            Log(FormatString(UiText(v6HttpUp ? L"Web setup page (IPv4+IPv6): %s"
+            LogEssential(FormatString(UiText(v6HttpUp ? L"Web setup page (IPv4+IPv6): %s"
                                              : L"Web setup page: %s",
                                     v6HttpUp ? L"網頁設定頁面（IPv4+IPv6）: %s"
                                              : L"網頁設定頁面: %s").c_str(),
@@ -1254,7 +1295,7 @@ bool PrinterServer::Start() {
         }
     }
 
-    Log(UiText(L"Server started.", L"伺服器已啟動。"));
+    LogEssential(UiText(L"Server started.", L"伺服器已啟動。"));
     StartDriverPackagingThread();
 
     // The LPD listener serves clients that only speak RFC 1179.
@@ -1510,7 +1551,7 @@ bool PrinterServer::PrintRaw(const std::vector<unsigned char>& data, const std::
         return false;
     }
 
-    Log(FormatString(UiText(L"Sent %lu bytes to printer: %s (spooler job #%lu)",
+    LogEssential(FormatString(UiText(L"Sent %lu bytes to printer: %s (spooler job #%lu)",
                             L"\u5df2\u50b3\u9001 %lu \u4f4d\u5143\u7d44\u5230\u5370\u8868\u6a5f\uff1a%s\uff08\u4f5c\u696d #%lu\uff09").c_str(),
                      written, printerName.c_str(), jobId));
     WatchRawJobStatus(printerName, jobId, written);
@@ -1600,18 +1641,18 @@ void PrinterServer::WatchRawJobStatus(const std::wstring& printerName, DWORD job
     ::ClosePrinter(printerHandle);
 
     if (leftQueue) {
-        Log(FormatString(UiText(L"Spooler job #%lu (%lu bytes) finished and left the queue for %s.",
+        LogEssential(FormatString(UiText(L"Spooler job #%lu (%lu bytes) finished and left the queue for %s.",
                                 L"\u5217\u5370\u5de5\u4f5c #%lu\uff08%lu \u4f4d\u5143\u7d44\uff09\u5df2\u5728 %s \u7684\u4f47\u5217\u5b8c\u6210\u4e26\u96e2\u958b\u4f47\u5217\u3002").c_str(),
                          jobId, bytes, printerName.c_str()));
         return;
     }
     if (timedOutInFlight) {
-        Log(FormatString(UiText(L"Spooler job #%lu (%lu bytes) for %s was still printing after 8 s with no completion. The printer accepted the job but produced no output - check the printer panel, paper, and its connection.",
+        LogEssential(FormatString(UiText(L"Spooler job #%lu (%lu bytes) for %s was still printing after 8 s with no completion. The printer accepted the job but produced no output - check the printer panel, paper, and its connection.",
                                 L"\u5217\u5370\u5de5\u4f5c #%lu\uff08%lu \u4f4d\u5143\u7d44\uff09\u9001\u5f80 %s \u8d85\u904e 8 \u79d2\u4ecd\u5728\u5217\u5370\u4e2d\u672a\u5b8c\u6210\u3002\u5370\u8868\u6a5f\u5df2\u63a5\u6536\u5de5\u4f5c\u4f46\u6c92\u6709\u7522\u51fa\u7d19\u5f35\uff0c\u8acb\u6aa2\u67e5\u5370\u8868\u6a5f\u9762\u677f\u63d0\u793a\u3001\u7d19\u5f35\u8207\u9023\u7dda\u3002").c_str(),
                          jobId, bytes, printerName.c_str()));
         return;
     }
-    Log(FormatString(UiText(L"Spooler job #%lu (%lu bytes) for %s did not finish: %s. Check the printer queue and the printer itself.",
+    LogEssential(FormatString(UiText(L"Spooler job #%lu (%lu bytes) for %s did not finish: %s. Check the printer queue and the printer itself.",
                             L"\u5217\u5370\u5de5\u4f5c #%lu\uff08%lu \u4f4d\u5143\u7d44\uff09\u9001\u5f80 %s \u672a\u5b8c\u6210\uff1a%s\u3002\u8acb\u6aa2\u67e5\u5370\u8868\u6a5f\u4f47\u5217\u8207\u5370\u8868\u6a5f\u672c\u8eab\u3002").c_str(),
                      jobId, bytes, printerName.c_str(), lastStatus.c_str()));
 }
@@ -1628,7 +1669,7 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
     if (LooksLikeNativePrintLanguage(data)) {
         if (IsPdlToolAvailable()) {
             Log(L"PCL/PostScript payload detected; rasterising with the GhostPDL engine.");
-            Log(GetPdlToolStatus());
+            LogVerbose(GetPdlToolStatus());
             std::wstring pdlError;
             std::vector<RenderPage> pdlPages;
             if (!RasterizePdlPages(data, 300, &pdlPages, &pdlError)) {
@@ -1645,9 +1686,10 @@ bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,
                 }
                 return false;
             }
-            Log(FormatString(L"PDL document rasterised into %u page(s) with GhostPDL. [%s]",
-                             static_cast<unsigned int>(pdlPages.size()),
-                             GetLastPdlDiagnostics().c_str()));
+            Log(FormatString(UiText(L"PDL document rasterised into %u page(s) with GhostPDL.",
+                                    L"已用 GhostPDL 將 PDL 文件渲染為 %u 頁。").c_str(),
+                             static_cast<unsigned int>(pdlPages.size())));
+            LogVerbose(GetLastPdlDiagnostics());
             pages = std::move(pdlPages);
         } else {
             Log(L"Payload is a native printer language (PCL/PostScript) and the GhostPDL "
@@ -1882,7 +1924,7 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
         ::InetNtopA(AF_INET, &v4->sin_addr, addressBuffer, sizeof(addressBuffer));
     }
     const std::wstring clientLabel = Utf8ToWide(addressBuffer);
-    Log(FormatString(UiText(L"Client connected: %s -> %s:%d",
+    LogEssential(FormatString(UiText(L"Client connected: %s -> %s:%d",
                             L"\u7528\u6236\u7aef\u5df2\u9023\u7dda\uff1a%s -> %s:%d").c_str(),
                      clientLabel.c_str(),
                      printer.printerName.c_str(),
@@ -1989,9 +2031,9 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
                 DWORD written = 0;
                 ::WriteFile(archive, data.data(), static_cast<DWORD>(dumpBytes), &written, nullptr);
                 ::CloseHandle(archive);
-                Log(FormatString(L"Received job archived for diagnosis: %s (%u of %u bytes).",
-                                 archivePath.c_str(), static_cast<unsigned>(dumpBytes),
-                                 static_cast<unsigned>(data.size())));
+                LogVerbose(FormatString(L"Received job archived for diagnosis: %s (%u of %u bytes).",
+                                        archivePath.c_str(), static_cast<unsigned>(dumpBytes),
+                                        static_cast<unsigned>(data.size())));
                 // Keep the archive directory bounded; oldest files go first.
                 CleanupJobArchiveQuota();
             }
@@ -2003,17 +2045,17 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
 
     const std::wstring modeLabel = autoMode ? (L"AUTO->" + effectiveMode)
                                             : (ToLowerCopy(printer.mode) == L"xps" ? L"XPS" : L"RAW");
-    Log(FormatString(L"Received %u bytes (%S) for printer %s in %s mode.",
-                     static_cast<unsigned int>(data.size()),
-                     DetectRawDataDescription(data).c_str(),
-                     printer.printerName.c_str(),
-                     modeLabel.c_str()));
+    LogEssential(FormatString(L"Received %u bytes (%S) for printer %s in %s mode.",
+                              static_cast<unsigned int>(data.size()),
+                              DetectRawDataDescription(data).c_str(),
+                              printer.printerName.c_str(),
+                              modeLabel.c_str()));
 
     if (autoMode) {
-        Log(FormatString(L"AUTO selected %s mode for %s (%S).",
-                         effectiveMode.c_str(),
-                         printer.printerName.c_str(),
-                         DetectRawDataDescription(data).c_str()));
+        LogVerbose(FormatString(L"AUTO selected %s mode for %s (%S).",
+                                effectiveMode.c_str(),
+                                printer.printerName.c_str(),
+                                DetectRawDataDescription(data).c_str()));
     }
 
     PrintRaw(data, printer.printerName, effectiveMode);

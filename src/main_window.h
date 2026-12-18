@@ -40,6 +40,7 @@ private:
         IdMinimizeToTrayCheck,
         IdLanguageCombo,
         IdApplyLanguageButton,
+        IdLogLevelCombo,
         IdAboutGithubLink,
         IdAboutForkLink,
         IdEnableLpdCheck,
@@ -68,6 +69,8 @@ private:
     void ShowActiveTab();
     void ApplyTranslations();
     void PopulateLanguageCombo();
+    void PopulateLogLevelCombo();
+    void OnLogLevelChanged();
     void UpdateTitle();
 
     void RefreshInstalledPrinters();
@@ -126,6 +129,9 @@ private:
     NOTIFYICONDATAW trayData_{};
     bool trayIconAdded_ = false;
     std::vector<std::wstring> languageCodes_;
+    HWND logLevelLabel_ = nullptr;
+    HWND logLevelCombo_ = nullptr;
+    std::vector<std::wstring> logLevelValues_;
 
     HWND tabControl_ = nullptr;
     HWND serverPage_ = nullptr;

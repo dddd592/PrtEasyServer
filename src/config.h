@@ -25,10 +25,20 @@ std::wstring PrintModeDisplayName(const std::wstring& mode);
 std::wstring NormalizeAddrMode(const std::wstring& mode);
 std::wstring AddrModeDisplayName(const std::wstring& mode);
 
+// Same helpers for the UI log verbosity ("concise", "normal" or "verbose";
+// unknown values fall back to "concise"). The file log is never filtered.
+std::wstring NormalizeLogLevel(const std::wstring& level);
+std::wstring LogLevelDisplayName(const std::wstring& level);
+
 struct AppConfig {
     std::vector<PrinterConfigEntry> printers;
     int webPort = 80;
     std::wstring language = L"en";
+    // Controls how much of the log the UI shows. The log file on disk always
+    // keeps every line regardless of this setting, so diagnosis is never
+    // limited by a quieter UI. "concise" (default) shows only outcomes and
+    // errors, "normal" hides developer traces, "verbose" shows everything.
+    std::wstring logLevel = L"concise";
     bool minimizeToTray = true;
     // LPD (RFC 1179) listener settings. A port of 0 disables the listener.
     bool enableLpd = false;
