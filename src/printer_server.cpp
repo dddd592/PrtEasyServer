@@ -1560,6 +1560,7 @@ void PrinterServer::WatchRawJobStatus(const std::wstring& printerName, DWORD job
 
     const DWORD deadline = ::GetTickCount() + 8000;
     bool leftQueue = false;
+    bool timedOutInFlight = false;
     std::wstring lastStatus;
     for (;;) {
         BYTE buffer[4096] = {};
@@ -1586,6 +1587,11 @@ void PrinterServer::WatchRawJobStatus(const std::wstring& printerName, DWORD job
             break;  // parked in a state that will not resolve by itself
         }
         if (::GetTickCount() >= deadline) {
+            // Entry-level host-based printers often never report paper-out or
+            // panel errors back to the spooler: the job just keeps showing
+            // "printing" forever while the device waits. Distinguish that
+            // from jobs parked with an explicit error flag.
+            timedOutInFlight = ((status & (JOB_STATUS_PRINTING | JOB_STATUS_SPOOLING)) != 0);
             break;
         }
         ::Sleep(500);
@@ -1596,6 +1602,12 @@ void PrinterServer::WatchRawJobStatus(const std::wstring& printerName, DWORD job
     if (leftQueue) {
         Log(FormatString(UiText(L"Spooler job #%lu (%lu bytes) finished and left the queue for %s.",
                                 L"\u5217\u5370\u5de5\u4f5c #%lu\uff08%lu \u4f4d\u5143\u7d44\uff09\u5df2\u5728 %s \u7684\u4f47\u5217\u5b8c\u6210\u4e26\u96e2\u958b\u4f47\u5217\u3002").c_str(),
+                         jobId, bytes, printerName.c_str()));
+        return;
+    }
+    if (timedOutInFlight) {
+        Log(FormatString(UiText(L"Spooler job #%lu (%lu bytes) for %s was still printing after 8 s with no completion. The printer accepted the job but produced no output - check the printer panel, paper, and its connection.",
+                                L"\u5217\u5370\u5de5\u4f5c #%lu\uff08%lu \u4f4d\u5143\u7d44\uff09\u9001\u5f80 %s \u8d85\u904e 8 \u79d2\u4ecd\u5728\u5217\u5370\u4e2d\u672a\u5b8c\u6210\u3002\u5370\u8868\u6a5f\u5df2\u63a5\u6536\u5de5\u4f5c\u4f46\u6c92\u6709\u7522\u51fa\u7d19\u5f35\uff0c\u8acb\u6aa2\u67e5\u5370\u8868\u6a5f\u9762\u677f\u63d0\u793a\u3001\u7d19\u5f35\u8207\u9023\u7dda\u3002").c_str(),
                          jobId, bytes, printerName.c_str()));
         return;
     }
