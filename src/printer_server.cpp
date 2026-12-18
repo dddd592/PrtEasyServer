@@ -1510,10 +1510,98 @@ bool PrinterServer::PrintRaw(const std::vector<unsigned char>& data, const std::
         return false;
     }
 
-    Log(FormatString(UiText(L"Sent %lu bytes to printer: %s",
-                            L"\u5df2\u50b3\u9001 %lu \u4f4d\u5143\u7d44\u5230\u5370\u8868\u6a5f\uff1a%s").c_str(),
-                     written, printerName.c_str()));
+    Log(FormatString(UiText(L"Sent %lu bytes to printer: %s (spooler job #%lu)",
+                            L"\u5df2\u50b3\u9001 %lu \u4f4d\u5143\u7d44\u5230\u5370\u8868\u6a5f\uff1a%s\uff08\u4f5c\u696d #%lu\uff09").c_str(),
+                     written, printerName.c_str(), jobId));
+    WatchRawJobStatus(printerName, jobId, written);
     return true;
+}
+
+// WritePrinter succeeding only means the local spooler accepted the RAW
+// bytes; the job still has to leave the queue through the port monitor.
+// A printer that is offline, paused, or waiting for paper keeps the job
+// silently parked, which made "sent N bytes" misleading during diagnosis.
+// Watch the job briefly and report how it ended.
+void PrinterServer::WatchRawJobStatus(const std::wstring& printerName, DWORD jobId, DWORD bytes) const {
+    HANDLE printerHandle = nullptr;
+    if (!::OpenPrinterW(const_cast<LPWSTR>(printerName.c_str()), &printerHandle, nullptr)) {
+        Log(FormatString(UiText(L"Could not reopen %s to observe spooler job #%lu: %s",
+                                L"\u7121\u6cd5\u91cd\u65b0\u958b\u555f %s \u4ee5\u89c0\u5bdf\u5217\u5370\u5de5\u4f5c #%lu\uff1a%s").c_str(),
+                         printerName.c_str(), jobId, FormatLastErrorMessage().c_str()));
+        return;
+    }
+
+    auto describeStatus = [](DWORD status) -> std::wstring {
+        std::wstring parts;
+        auto append = [&parts](const wchar_t* text) {
+            if (!parts.empty()) parts += L", ";
+            parts += text;
+        };
+        if (status == 0) append(L"queued");
+        if (status & JOB_STATUS_PAUSED) append(L"paused");
+        if (status & JOB_STATUS_ERROR) append(L"error");
+        if (status & JOB_STATUS_DELETING) append(L"deleting");
+        if (status & JOB_STATUS_SPOOLING) append(L"spooling");
+        if (status & JOB_STATUS_PRINTING) append(L"printing");
+        if (status & JOB_STATUS_OFFLINE) append(L"printer offline");
+        if (status & JOB_STATUS_PAPEROUT) append(L"paper out");
+        if (status & JOB_STATUS_PRINTED) append(L"printed");
+        if (status & JOB_STATUS_DELETED) append(L"deleted");
+        if (status & JOB_STATUS_BLOCKED_DEVQ) append(L"blocked by device queue");
+        if (status & JOB_STATUS_USER_INTERVENTION) append(L"user intervention required");
+        if (status & JOB_STATUS_COMPLETE) append(L"complete");
+        return parts;
+    };
+
+    const DWORD finishFlags = JOB_STATUS_PRINTED | JOB_STATUS_COMPLETE;
+    const DWORD troubleFlags = JOB_STATUS_PAUSED | JOB_STATUS_ERROR | JOB_STATUS_OFFLINE |
+                               JOB_STATUS_PAPEROUT | JOB_STATUS_BLOCKED_DEVQ |
+                               JOB_STATUS_USER_INTERVENTION;
+
+    const DWORD deadline = ::GetTickCount() + 8000;
+    bool leftQueue = false;
+    std::wstring lastStatus;
+    for (;;) {
+        BYTE buffer[4096] = {};
+        DWORD needed = 0;
+        if (!::GetJobW(printerHandle, jobId, 1, buffer, sizeof(buffer), &needed)) {
+            const DWORD error = ::GetLastError();
+            if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND ||
+                error == ERROR_FILE_NOT_FOUND) {
+                leftQueue = true;  // job no longer exists in the queue
+                break;
+            }
+            lastStatus = UiText(L"status query failed", L"\u72c0\u614b\u67e5\u8a62\u5931\u6557");
+            break;
+        }
+        const auto* job = reinterpret_cast<const JOB_INFO_1W*>(buffer);
+        const DWORD status = job->Status;
+        if ((status & finishFlags) != 0) {
+            leftQueue = true;
+            break;
+        }
+        lastStatus = describeStatus(status);
+        if (((status & troubleFlags) != 0) &&
+            ((status & (JOB_STATUS_PRINTING | JOB_STATUS_SPOOLING)) == 0)) {
+            break;  // parked in a state that will not resolve by itself
+        }
+        if (::GetTickCount() >= deadline) {
+            break;
+        }
+        ::Sleep(500);
+    }
+
+    ::ClosePrinter(printerHandle);
+
+    if (leftQueue) {
+        Log(FormatString(UiText(L"Spooler job #%lu (%lu bytes) finished and left the queue for %s.",
+                                L"\u5217\u5370\u5de5\u4f5c #%lu\uff08%lu \u4f4d\u5143\u7d44\uff09\u5df2\u5728 %s \u7684\u4f47\u5217\u5b8c\u6210\u4e26\u96e2\u958b\u4f47\u5217\u3002").c_str(),
+                         jobId, bytes, printerName.c_str()));
+        return;
+    }
+    Log(FormatString(UiText(L"Spooler job #%lu (%lu bytes) for %s did not finish: %s. Check the printer queue and the printer itself.",
+                            L"\u5217\u5370\u5de5\u4f5c #%lu\uff08%lu \u4f4d\u5143\u7d44\uff09\u9001\u5f80 %s \u672a\u5b8c\u6210\uff1a%s\u3002\u8acb\u6aa2\u67e5\u5370\u8868\u6a5f\u4f47\u5217\u8207\u5370\u8868\u6a5f\u672c\u8eab\u3002").c_str(),
+                     jobId, bytes, printerName.c_str(), lastStatus.c_str()));
 }
 
 bool PrinterServer::PrintRendered(const std::vector<unsigned char>& data,

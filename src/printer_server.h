@@ -129,6 +129,12 @@ private:
     void HandleRawClientInner(SOCKET clientSocket, const sockaddr_storage& clientAddress,
                               const PrinterConfigEntry& printer);
     bool PrintRaw(const std::vector<unsigned char>& data, const std::wstring& printerName, const std::wstring& mode) const;
+    // WritePrinter succeeding only means the local spooler accepted the RAW
+    // bytes; the job still has to leave the queue through the port monitor.
+    // Watch the submitted job briefly and log whether it printed or got
+    // parked (offline / paused / paper out / blocked), so a silent no-output
+    // printer is visible in the log instead of a misleading "sent N bytes".
+    void WatchRawJobStatus(const std::wstring& printerName, DWORD jobId, DWORD bytes) const;
     bool PrintRendered(const std::vector<unsigned char>& data,
                        const std::wstring& printerName,
                        const RenderJobOptions& options,
