@@ -3468,7 +3468,39 @@ function Expand-ZipCompat($zipPath, $destinationPath) {
     }
     throw $extractArchiveError
 }
+function Add-TrustedPublisherCertFromCatalog($infPath) {
+    # Drivers signed by a vendor CA trigger the "Do you want to install this
+    # device software?" security dialog unless the publisher certificate is
+    # already trusted. Import the catalog signer into the machine
+    # TrustedPublisher store so pnputil installs silently.
+    try {
+        $catalogDir = Split-Path -Parent $infPath
+        $catalogs = Get-ChildItem -LiteralPath $catalogDir -Filter '*.cat' -ErrorAction SilentlyContinue
+        if (-not $catalogs) { return }
+        $signers = @()
+        foreach ($catalog in $catalogs) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $catalog.FullName -ErrorAction SilentlyContinue
+            if ($signature -and $signature.SignerCertificate) {
+                $signers += $signature.SignerCertificate
+            }
+        }
+        if (-not $signers) {
+            Write-SetupLog ('no catalog signer found: ' + $catalogDir)
+            return
+        }
+        $cerPath = Join-Path $env:TEMP 'PrtEasyServer_publisher.cer'
+        foreach ($signer in $signers) {
+            [System.IO.File]::WriteAllBytes($cerPath, $signer.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            $addProcess = Start-Process -FilePath 'certutil.exe' -ArgumentList @('-f', '-addstore', 'TrustedPublisher', ('"{0}"' -f $cerPath)) -PassThru -Wait -WindowStyle Hidden
+            Write-SetupLog ('trusted publisher added exit=' + $addProcess.ExitCode + ' subject=' + $signer.Subject)
+        }
+        Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-SetupLog ('trusted publisher import failed: ' + $_.Exception.Message)
+    }
+}
 function Install-DriverFromInf($infPath, $modelName) {
+    Add-TrustedPublisherCertFromCatalog $infPath
     # pnputil first: it stages the package through the PnP driver store with
     # proper catalog validation (printui /ia fails silently on some Windows
     # 11 builds even for perfectly signed packages) and its exit code and
@@ -4169,7 +4201,39 @@ function Expand-ZipCompat($zipPath, $destinationPath) {
     }
     throw 'The driver package could not be extracted.'
 }
+function Add-TrustedPublisherCertFromCatalog($infPath) {
+    # Drivers signed by a vendor CA trigger the "Do you want to install this
+    # device software?" security dialog unless the publisher certificate is
+    # already trusted. Import the catalog signer into the machine
+    # TrustedPublisher store so pnputil installs silently.
+    try {
+        $catalogDir = Split-Path -Parent $infPath
+        $catalogs = Get-ChildItem -LiteralPath $catalogDir -Filter '*.cat' -ErrorAction SilentlyContinue
+        if (-not $catalogs) { return }
+        $signers = @()
+        foreach ($catalog in $catalogs) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $catalog.FullName -ErrorAction SilentlyContinue
+            if ($signature -and $signature.SignerCertificate) {
+                $signers += $signature.SignerCertificate
+            }
+        }
+        if (-not $signers) {
+            Write-SetupLog ('no catalog signer found: ' + $catalogDir)
+            return
+        }
+        $cerPath = Join-Path $env:TEMP 'PrtEasyServer_publisher.cer'
+        foreach ($signer in $signers) {
+            [System.IO.File]::WriteAllBytes($cerPath, $signer.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            $addProcess = Start-Process -FilePath 'certutil.exe' -ArgumentList @('-f', '-addstore', 'TrustedPublisher', ('"{0}"' -f $cerPath)) -PassThru -Wait -WindowStyle Hidden
+            Write-SetupLog ('trusted publisher added exit=' + $addProcess.ExitCode + ' subject=' + $signer.Subject)
+        }
+        Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-SetupLog ('trusted publisher import failed: ' + $_.Exception.Message)
+    }
+}
 function Install-DriverFromInf($infPath, $modelName) {
+    Add-TrustedPublisherCertFromCatalog $infPath
     # pnputil first: it stages the package through the PnP driver store with
     # proper catalog validation (printui /ia fails silently on some Windows
     # 11 builds even for perfectly signed packages).
