@@ -156,6 +156,7 @@ AppConfig ConfigStore::Load() const {
     config.enableLpd = ParseBoolValue(json, L"enable_lpd", false);
     config.lpdPort = ParseIntValue(json, L"lpd_port", 515);
     config.enableMdns = ParseBoolValue(json, L"enable_mdns", true);
+    config.enableUpdateCheck = ParseBoolValue(json, L"enable_update_check", true);
     config.printApiToken = ParseStringValue(json, L"print_api_token", L"");
     if (config.lpdPort <= 0 || config.lpdPort > 65535) {
         config.lpdPort = 515;
@@ -226,6 +227,7 @@ bool ConfigStore::Save(const AppConfig& config) const {
     output << L"  \"enable_lpd\": " << (config.enableLpd ? L"true" : L"false") << L",\n";
     output << L"  \"lpd_port\": " << config.lpdPort << L",\n";
     output << L"  \"enable_mdns\": " << (config.enableMdns ? L"true" : L"false") << L",\n";
+    output << L"  \"enable_update_check\": " << (config.enableUpdateCheck ? L"true" : L"false") << L",\n";
     output << L"  \"print_api_token\": \"" << JsonEscape(config.printApiToken) << L"\"\n";
     output << L"}\n";
 

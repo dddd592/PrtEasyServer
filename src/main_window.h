@@ -54,6 +54,7 @@ private:
         IdEnableLpdCheck,
         IdLpdPortEdit,
         IdEnableMdnsCheck,
+        IdAutoUpdateCheck,
         IdServerStatusStatic,
         IdStartupStatusStatic,
         IdStatusDetailsStatic,
@@ -193,6 +194,7 @@ private:
     HWND lpdPortEdit_ = nullptr;
     HWND lpdPortLabel_ = nullptr;
     HWND enableMdnsCheck_ = nullptr;
+    HWND autoUpdateCheck_ = nullptr;
     HWND languageFrame_ = nullptr;
     HWND languageLabel_ = nullptr;
     HWND languageCombo_ = nullptr;

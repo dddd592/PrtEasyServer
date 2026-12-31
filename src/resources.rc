@@ -4,8 +4,8 @@
 IDI_APP_ICON ICON "..\\assets\\printer.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,4,1,1
- PRODUCTVERSION 2,4,1,1
+ FILEVERSION 2,4,1,2
+ PRODUCTVERSION 2,4,1,2
  FILEFLAGSMASK 0x3FL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "PrtEasyServer"
             VALUE "FileDescription", "PrtEasyServer - Windows Network Print Server"
-            VALUE "FileVersion", "2.4.1.1"
+            VALUE "FileVersion", "2.4.1.2"
             VALUE "InternalName", "PrtEasyServer-Custom"
             VALUE "LegalCopyright", "Copyright (C) 2024 PrtEasyServer - MIT License"
             VALUE "OriginalFilename", "PrtEasyServer-Custom.exe"
             VALUE "ProductName", "PrtEasyServer"
-            VALUE "ProductVersion", "2.4.1.1"
+            VALUE "ProductVersion", "2.4.1.2"
         END
     END
     BLOCK "VarFileInfo"

@@ -45,6 +45,10 @@ struct AppConfig {
     int lpdPort = 515;
     // mDNS service advertisement so clients can auto-discover the printers.
     bool enableMdns = true;
+    // GitHub-Releases update check at startup. When false the program never
+    // probes github.com in the background; the About-page button keeps
+    // working so a manual check is still possible.
+    bool enableUpdateCheck = true;
     // Shared secret for POST /api/print. Empty (default) keeps the API open
     // on the LAN; when set, every print request must send the same value in
     // the X-Print-Token header or it is rejected with 401.

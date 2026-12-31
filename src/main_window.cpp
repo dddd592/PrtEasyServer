@@ -422,8 +422,13 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             }
 
             // Silent update check at startup: the background thread only
-            // pops a dialog when a newer GitHub release exists.
-            ::PostMessageW(hwnd_, kMsgUpdateCheck, 0, 0);
+            // pops a dialog when a newer GitHub release exists. The user can
+            // turn the automatic check off in the settings page.
+            if (server_.GetConfigCopy().enableUpdateCheck) {
+                ::PostMessageW(hwnd_, kMsgUpdateCheck, 0, 0);
+            } else {
+                AppendLog(localizer_.Get(L"log_update_check_disabled"));
+            }
             return 0;
         }
         case WM_SIZE: {
@@ -781,7 +786,9 @@ void MainWindow::CreateSettingsPageControls() {
     lpdPortEdit_ = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"515", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                      0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdLpdPortEdit), instance_, nullptr);
     enableMdnsCheck_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                        0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdEnableMdnsCheck), instance_, nullptr);
+                                         0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdEnableMdnsCheck), instance_, nullptr);
+    autoUpdateCheck_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                         0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdAutoUpdateCheck), instance_, nullptr);
 
     languageFrame_ = CreateGroupBox(settingsPage_, L"");
     languageLabel_ = CreateLabel(settingsPage_, L"");
@@ -811,7 +818,7 @@ void MainWindow::CreateSettingsPageControls() {
     checkUpdateButton_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                            0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdCheckUpdateButton), instance_, nullptr);
 
-    for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, enableLpdCheck_, lpdPortLabel_, lpdPortEdit_, enableMdnsCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_, logLevelLabel_, logLevelCombo_,
+    for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, enableLpdCheck_, lpdPortLabel_, lpdPortEdit_, enableMdnsCheck_, autoUpdateCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_, logLevelLabel_, logLevelCombo_,
                          aboutFrame_, aboutTitleStatic_, aboutVersionStatic_, aboutGithubLabelStatic_,
                          aboutGithubLink_, aboutLegacyHeaderStatic_, aboutLegacyUrlStatic_, aboutLegacy2Link_, aboutSummaryStatic_, checkUpdateButton_}) {
         ApplyFont(control);
@@ -903,21 +910,22 @@ void MainWindow::LayoutServerPage(int width, int height) {
 
 void MainWindow::LayoutSettingsPage(int width, int height) {
     const int margin = 12;
-    ::MoveWindow(appSettingsFrame_, 0, 0, width, 152, TRUE);
+    ::MoveWindow(appSettingsFrame_, 0, 0, width, 182, TRUE);
     ::MoveWindow(minimizeToTrayCheck_, margin, 34, width - margin * 2, 24, TRUE);
     ::MoveWindow(enableLpdCheck_, margin, 64, width - margin * 2, 24, TRUE);
     ::MoveWindow(lpdPortLabel_, margin, 92, 100, 20, TRUE);
     ::MoveWindow(lpdPortEdit_, margin + 110, 90, 90, 24, TRUE);
     ::MoveWindow(enableMdnsCheck_, margin, 120, width - margin * 2, 24, TRUE);
+    ::MoveWindow(autoUpdateCheck_, margin, 148, width - margin * 2, 24, TRUE);
 
-    ::MoveWindow(languageFrame_, 0, 162, width, 132, TRUE);
-    ::MoveWindow(languageLabel_, margin, 196, 150, 20, TRUE);
-    ::MoveWindow(languageCombo_, margin + 160, 192, 220, 140, TRUE);
-    ::MoveWindow(applyLanguageButton_, margin + 392, 190, 120, 30, TRUE);
-    ::MoveWindow(logLevelLabel_, margin, 238, 150, 20, TRUE);
-    ::MoveWindow(logLevelCombo_, margin + 160, 234, 220, 140, TRUE);
+    ::MoveWindow(languageFrame_, 0, 192, width, 132, TRUE);
+    ::MoveWindow(languageLabel_, margin, 226, 150, 20, TRUE);
+    ::MoveWindow(languageCombo_, margin + 160, 222, 220, 140, TRUE);
+    ::MoveWindow(applyLanguageButton_, margin + 392, 220, 120, 30, TRUE);
+    ::MoveWindow(logLevelLabel_, margin, 268, 150, 20, TRUE);
+    ::MoveWindow(logLevelCombo_, margin + 160, 264, 220, 140, TRUE);
 
-    const int aboutTop = 302;
+    const int aboutTop = 332;
     const int aboutFrameHeight = std::min(340, std::max(250, height - aboutTop - 12));
     ::MoveWindow(aboutFrame_, 0, aboutTop, width, aboutFrameHeight, TRUE);
     const int aboutLeft = margin + 6;
@@ -966,6 +974,7 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(enableLpdCheck_, localizer_.Get(L"setting_enable_lpd").c_str());
     ::SetWindowTextW(lpdPortLabel_, localizer_.Get(L"label_lpd_port").c_str());
     ::SetWindowTextW(enableMdnsCheck_, localizer_.Get(L"setting_enable_mdns").c_str());
+    ::SetWindowTextW(autoUpdateCheck_, localizer_.Get(L"setting_enable_update_check").c_str());
     ::SetWindowTextW(webPortHintStatic_, localizer_.Get(L"web_port_hint").c_str());
     ::SetWindowTextW(serverControlFrame_, localizer_.Get(L"frame_server_control").c_str());
     ::SetWindowTextW(startButton_, localizer_.Get(L"button_start").c_str());
@@ -1007,7 +1016,7 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(aboutTitleStatic_, chineseUi
         ? (traditionalChinese ? L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668" : L"PrtEasyServer - Windows 网络打印服务器")
         : L"PrtEasyServer - Windows Network Print Server");
-    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4.1.1" : L"版本 2.4.1.1") : L"Version 2.4.1.1");
+    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4.1.2" : L"版本 2.4.1.2") : L"Version 2.4.1.2");
     ::SetWindowTextW(checkUpdateButton_, localizer_.Get(L"button_check_update").c_str());
     ::SetWindowTextW(aboutGithubLabelStatic_, L"GitHub:");
     ::SetWindowTextW(aboutGithubLink_, L"https://github.com/dddd592/PrtEasyServer");
@@ -1141,6 +1150,7 @@ void MainWindow::LoadConfigIntoUi() {
     ::SendMessageW(enableLpdCheck_, BM_SETCHECK, config.enableLpd ? BST_CHECKED : BST_UNCHECKED, 0);
     SetEditText(lpdPortEdit_, std::to_wstring(config.lpdPort));
     ::SendMessageW(enableMdnsCheck_, BM_SETCHECK, config.enableMdns ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(autoUpdateCheck_, BM_SETCHECK, config.enableUpdateCheck ? BST_CHECKED : BST_UNCHECKED, 0);
     SetSuggestedNextPrinterPort();
     if (!config.printers.empty()) {
         const PrinterConfigEntry& first = config.printers.front();
@@ -1168,6 +1178,7 @@ AppConfig MainWindow::CollectConfigFromUi(bool* ok, std::wstring* errorText) con
     config.enableLpd = (::SendMessageW(enableLpdCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     config.lpdPort = ParsePortValue(GetWindowTextString(lpdPortEdit_), 515);
     config.enableMdns = (::SendMessageW(enableMdnsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    config.enableUpdateCheck = (::SendMessageW(autoUpdateCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     if (config.webPort <= 0 || config.webPort > 65535) {
         if (ok) {
