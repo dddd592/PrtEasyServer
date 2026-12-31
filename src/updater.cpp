@@ -26,6 +26,17 @@ constexpr wchar_t kAssetName[] = L"PrtEasyServer-Custom.exe";
 // Version helpers
 // ---------------------------------------------------------------------------
 
+std::wstring Utf8ToWideText(const std::string& text) {
+    if (text.empty()) return std::wstring();
+    const int len = ::MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                          static_cast<int>(text.size()), nullptr, 0);
+    if (len <= 0) return std::wstring();
+    std::wstring result(static_cast<std::size_t>(len), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                          &result[0], len);
+    return result;
+}
+
 // Strips a leading "v"/"V" and anything after the numeric core (e.g. "2.4.1-rc1").
 std::wstring NormalizeVersionTag(const std::wstring& tag) {
     std::wstring version = tag;
@@ -226,6 +237,20 @@ bool CheckForUpdate(UpdateInfo* info, std::wstring* errorText) {
     info->downloadUrl = std::wstring(L"https://github.com/") + kRepoPath +
                         L"/releases/download/" + tag + L"/" + kAssetName;
     info->updateAvailable = CompareVersions(info->latestVersion, kAppVersion) > 0;
+
+    // Best-effort changelog: releases may attach a plain release-notes.txt
+    // asset. Failure is never fatal - the update does not depend on it and a
+    // release without the asset simply logs without notes.
+    if (info->updateAvailable) {
+        const std::wstring notesPath = std::wstring(L"/") + kRepoPath +
+                                       L"/releases/download/" + tag + L"/release-notes.txt";
+        std::vector<unsigned char> notesBytes;
+        if (HttpsGet(kDownloadHost, notesPath, L"text/plain", &notesBytes, nullptr, nullptr)) {
+            if (notesBytes.size() > 4096) notesBytes.resize(4096);  // keep the log readable
+            info->releaseNotes = Utf8ToWideText(
+                std::string(notesBytes.begin(), notesBytes.end()));
+        }
+    }
     return true;
 }
 

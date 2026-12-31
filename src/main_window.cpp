@@ -1016,7 +1016,7 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(aboutTitleStatic_, chineseUi
         ? (traditionalChinese ? L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668" : L"PrtEasyServer - Windows 网络打印服务器")
         : L"PrtEasyServer - Windows Network Print Server");
-    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4.1.2" : L"版本 2.4.1.2") : L"Version 2.4.1.2");
+    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4.1.3" : L"版本 2.4.1.3") : L"Version 2.4.1.3");
     ::SetWindowTextW(checkUpdateButton_, localizer_.Get(L"button_check_update").c_str());
     ::SetWindowTextW(aboutGithubLabelStatic_, L"GitHub:");
     ::SetWindowTextW(aboutGithubLink_, L"https://github.com/dddd592/PrtEasyServer");
@@ -1799,15 +1799,19 @@ void MainWindow::OnUpdateCheckResult(UpdateCheckResult* result, bool showNoUpdat
 
     // Download in the background; the UI stays responsive meanwhile.
     const std::wstring downloadUrl = result->info.downloadUrl;
+    const std::wstring releaseNotes = result->info.releaseNotes;
+    const std::wstring latestVersion = result->info.latestVersion;
     const std::wstring destPath = GetModuleDirectory() + L"\\PrtEasyServer-Custom.new.exe";
     AppendLog(FormatString(localizer_.Get(L"update_downloading").c_str(),
                            result->info.latestVersion.c_str()));
     delete result;
     result = nullptr;
     HWND hwnd = hwnd_;
-    std::thread([hwnd, downloadUrl, destPath]() {
+    std::thread([hwnd, downloadUrl, destPath, releaseNotes, latestVersion]() {
         auto* result = new UpdateDownloadResult();
         result->filePath = destPath;
+        result->latestVersion = latestVersion;
+        result->releaseNotes = releaseNotes;
         result->ok = DownloadUpdate(downloadUrl, destPath, &result->errorText);
         ::PostMessageW(hwnd, kMsgUpdateDownloaded, reinterpret_cast<WPARAM>(result), 0);
     }).detach();
@@ -1834,6 +1838,32 @@ void MainWindow::OnUpdateDownloadResult(UpdateDownloadResult* result) {
                       MB_ICONERROR | MB_OK);
         delete result;
         return;
+    }
+
+    // The log file survives the restart, so writing the changelog here makes
+    // it visible right after the new version comes back up.
+    if (!result->releaseNotes.empty()) {
+        AppendLog(FormatString(localizer_.Get(L"update_notes_log").c_str(),
+                               result->latestVersion.c_str()));
+        constexpr std::size_t kMaxLines = 12;
+        constexpr std::size_t kMaxLineLength = 160;
+        std::size_t start = 0;
+        std::size_t logged = 0;
+        while (start < result->releaseNotes.size() && logged < kMaxLines) {
+            std::size_t end = result->releaseNotes.find(L'\n', start);
+            std::wstring line = result->releaseNotes.substr(
+                start, end == std::wstring::npos ? std::wstring::npos : end - start);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            if (end == std::wstring::npos) start = result->releaseNotes.size();
+            else start = end + 1;
+            if (line.empty()) continue;
+            if (line.size() > kMaxLineLength) {
+                line.resize(kMaxLineLength);
+                line += L"...";
+            }
+            AppendLog(line);
+            ++logged;
+        }
     }
 
     AppendLog(localizer_.Get(L"update_restarting"));
