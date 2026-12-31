@@ -40,8 +40,3 @@ bool DownloadUpdate(const std::wstring& url, const std::wstring& destPath,
 // moves newExePath over the running EXE (a .old.exe backup is kept) and
 // restarts the application. Call right before quitting.
 bool ScheduleUpdateReplacement(const std::wstring& newExePath, std::wstring* errorText);
-
-// One-shot flow used by the web /api/update/apply endpoint: check, download
-// next to the current EXE and schedule the replacement. Returns true when the
-// caller should exit shortly (the helper restarts the app).
-bool PerformWebUpdate(std::wstring* errorText);

@@ -14,21 +14,13 @@
 
 namespace {
 
-constexpr wchar_t kApiHost[] = L"api.github.com";
 constexpr wchar_t kDownloadHost[] = L"github.com";
-constexpr wchar_t kReleasesPath[] = L"/repos/dddd592/PrtEasyServer/releases/latest";
-
-std::wstring Utf8ToWideLocal(const std::string& text) {
-    if (text.empty()) return std::wstring();
-    const int len = ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
-                                          static_cast<int>(text.size()), nullptr, 0);
-    std::wstring result(static_cast<std::size_t>(len), L'\0');
-    if (len > 0) {
-        ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                              &result[0], len);
-    }
-    return result;
-}
+constexpr wchar_t kRepoPath[] = L"dddd592/PrtEasyServer";
+// github.com/<repo>/releases/latest always 302-redirects to /tag/<tag_name>;
+// probing it costs nothing, unlike the api.github.com anonymous quota (60/h
+// per shared NAT IP -> 403 "HTTP status 403" on check).
+constexpr wchar_t kReleasesLatestPagePath[] = L"/dddd592/PrtEasyServer/releases/latest";
+constexpr wchar_t kAssetName[] = L"PrtEasyServer-Custom.exe";
 
 // ---------------------------------------------------------------------------
 // Version helpers
@@ -62,86 +54,6 @@ int CompareVersions(const std::wstring& a, const std::wstring& b) {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal JSON value extraction (GitHub release payloads are flat enough)
-// ---------------------------------------------------------------------------
-
-std::string ExtractJsonStringValue(const std::string& json, const std::string& key) {
-    const std::string needle = "\"" + key + "\"";
-    std::size_t pos = json.find(needle);
-    if (pos == std::string::npos) return std::string();
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return std::string();
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
-    if (pos >= json.size() || json[pos] != '"') return std::string();
-    ++pos;
-    std::string value;
-    while (pos < json.size()) {
-        const char c = json[pos];
-        if (c == '\\' && pos + 1 < json.size()) {
-            const char next = json[pos + 1];
-            switch (next) {
-                case '"': value += '"'; break;
-                case '\\': value += '\\'; break;
-                case '/': value += '/'; break;
-                case 'n': value += '\n'; break;
-                case 't': value += '\t'; break;
-                case 'r': value += '\r'; break;
-                default: value += next; break;
-            }
-            pos += 2;
-            continue;
-        }
-        if (c == '"') break;
-        value += c;
-        ++pos;
-    }
-    return value;
-}
-
-std::vector<std::string> ExtractJsonStringArray(const std::string& json, const std::string& key) {
-    std::vector<std::string> values;
-    const std::string needle = "\"" + key + "\"";
-    std::size_t pos = 0;
-    while (true) {
-        pos = json.find(needle, pos);
-        if (pos == std::string::npos) break;
-        pos = json.find(':', pos + needle.size());
-        if (pos == std::string::npos) break;
-        ++pos;
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
-        if (pos >= json.size() || json[pos] != '"') break;
-        ++pos;
-        std::string value;
-        bool closed = false;
-        while (pos < json.size()) {
-            const char c = json[pos];
-            if (c == '\\' && pos + 1 < json.size()) {
-                const char next = json[pos + 1];
-                switch (next) {
-                    case '"': value += '"'; break;
-                    case '\\': value += '\\'; break;
-                    case '/': value += '/'; break;
-                    case 'n': value += '\n'; break;
-                    case 't': value += '\t'; break;
-                    case 'r': value += '\r'; break;
-                    default: value += next; break;
-                }
-                pos += 2;
-                continue;
-            }
-            if (c == '"') { closed = true; ++pos; break; }
-            value += c;
-            ++pos;
-        }
-        if (!closed) break;
-        values.push_back(value);
-        pos += 1;
-    }
-    return values;
-}
-
-// ---------------------------------------------------------------------------
 // WinHTTP plumbing (HTTPS GET with the current user's IE proxy settings)
 // ---------------------------------------------------------------------------
 
@@ -171,9 +83,15 @@ HINTERNET OpenSession(std::wstring* errorText) {
 }
 
 // HTTPS GET. Follows redirects automatically (asset URLs 302 to the CDN).
+// With noRedirect=true the first response is returned instead, and the
+// Location header (if any) is reported through locationOut - used to probe
+// github.com's /releases/latest 302 without burning api.github.com's
+// 60-requests-per-hour anonymous quota (shared NAT IPs hit it fast -> 403).
 bool HttpsGet(const wchar_t* host, const std::wstring& path, const wchar_t* accept,
-              std::vector<unsigned char>* out, long* statusCode, std::wstring* errorText) {
+              std::vector<unsigned char>* out, long* statusCode, std::wstring* errorText,
+              bool noRedirect = false, std::wstring* locationOut = nullptr) {
     out->clear();
+    if (locationOut) locationOut->clear();
     HINTERNET session = OpenSession(errorText);
     if (session == nullptr) return false;
 
@@ -194,6 +112,11 @@ bool HttpsGet(const wchar_t* host, const std::wstring& path, const wchar_t* acce
         return false;
     }
 
+    if (noRedirect) {
+        DWORD flag = WINHTTP_DISABLE_REDIRECTS;
+        ::WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &flag, sizeof(flag));
+    }
+
     std::wstring headers = std::wstring(L"User-Agent: PrtEasyServer/") + kAppVersion;
     if (accept != nullptr && accept[0] != L'\0') {
         headers += std::wstring(L"\r\nAccept: ") + accept;
@@ -211,19 +134,33 @@ bool HttpsGet(const wchar_t* host, const std::wstring& path, const wchar_t* acce
                                   WINHTTP_NO_HEADER_INDEX)) {
             if (statusCode) *statusCode = static_cast<long>(status);
         }
-        if (status == 200) {
+        if (locationOut != nullptr) {
+            wchar_t location[2048] = {};
+            DWORD locationSize = sizeof(location);
+            if (::WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION,
+                                      WINHTTP_HEADER_NAME_BY_INDEX, location, &locationSize,
+                                      WINHTTP_NO_HEADER_INDEX)) {
+                *locationOut = location;
+            }
+        }
+        const bool statusOk = noRedirect
+            ? (status >= 301 && status <= 307)
+            : (status == 200);
+        if (statusOk) {
             ok = true;
-            for (;;) {
-                DWORD available = 0;
-                if (!::WinHttpQueryDataAvailable(request, &available) || available == 0) break;
-                const std::size_t before = out->size();
-                out->resize(before + available);
-                DWORD read = 0;
-                if (!::WinHttpReadData(request, out->data() + before, available, &read) || read == 0) {
-                    out->resize(before);
-                    break;
+            if (!noRedirect) {
+                for (;;) {
+                    DWORD available = 0;
+                    if (!::WinHttpQueryDataAvailable(request, &available) || available == 0) break;
+                    const std::size_t before = out->size();
+                    out->resize(before + available);
+                    DWORD read = 0;
+                    if (!::WinHttpReadData(request, out->data() + before, available, &read) || read == 0) {
+                        out->resize(before);
+                        break;
+                    }
+                    out->resize(before + read);
                 }
-                out->resize(before + read);
             }
         } else if (errorText) {
             *errorText = FormatString(L"HTTP status %lu.", status);
@@ -259,34 +196,35 @@ bool CheckForUpdate(UpdateInfo* info, std::wstring* errorText) {
     info->latestVersion.clear();
     info->downloadUrl.clear();
 
-    std::vector<unsigned char> bytes;
-    if (!HttpsGet(kApiHost, kReleasesPath, L"application/vnd.github+json",
-                  &bytes, nullptr, errorText)) {
-        return false;
-    }
-    const std::string json(bytes.begin(), bytes.end());
-
-    const std::string tag = ExtractJsonStringValue(json, "tag_name");
-    if (tag.empty()) {
-        if (errorText) *errorText = L"Unexpected GitHub API response (no tag_name).";
-        return false;
-    }
-    info->latestVersion = NormalizeVersionTag(Utf8ToWideLocal(tag));
-
-    // Pick the main-program asset: any release asset ending in Custom*.exe.
-    for (const std::string& rawUrl : ExtractJsonStringArray(json, "browser_download_url")) {
-        const std::wstring url = Utf8ToWideLocal(rawUrl);
-        if (url.find(L"Custom") != std::wstring::npos &&
-            url.size() > 4 && url.compare(url.size() - 4, 4, L".exe") == 0) {
-            info->downloadUrl = url;
-            break;
+    // Do NOT call api.github.com: its anonymous quota (60/h per IP) is shared
+    // by every device behind a NAT/proxy and answers 403 quickly. Instead
+    // probe https://github.com/<repo>/releases/latest, which always answers a
+    // plain 302 whose Location ends with /tag/<tag_name>.
+    std::vector<unsigned char> body;
+    std::wstring location;
+    long status = 0;
+    if (!HttpsGet(kDownloadHost, kReleasesLatestPagePath, nullptr, &body, &status,
+                  errorText, /*noRedirect=*/true, &location)) {
+        if (errorText && !errorText->empty()) {
+            *errorText += L" (rate limit / network issue possible)";
         }
-    }
-    if (info->downloadUrl.empty()) {
-        if (errorText) *errorText = L"The latest release has no PrtEasyServer-Custom*.exe asset yet.";
         return false;
     }
+    const std::size_t tagPos = location.rfind(L"/tag/");
+    if (tagPos == std::wstring::npos || tagPos + 5 >= location.size()) {
+        if (errorText) {
+            *errorText = FormatString(L"Unexpected redirect target (%s).",
+                                      location.empty() ? L"missing Location" : location.c_str());
+        }
+        return false;
+    }
+    const std::wstring tag = location.substr(tagPos + 5);
+    info->latestVersion = NormalizeVersionTag(tag);
 
+    // The asset name is part of the release we publish; build its stable
+    // download URL directly instead of listing assets through the API.
+    info->downloadUrl = std::wstring(L"https://github.com/") + kRepoPath +
+                        L"/releases/download/" + tag + L"/" + kAssetName;
     info->updateAvailable = CompareVersions(info->latestVersion, kAppVersion) > 0;
     return true;
 }
@@ -359,15 +297,3 @@ bool ScheduleUpdateReplacement(const std::wstring& newExePath, std::wstring* err
     return true;
 }
 
-bool PerformWebUpdate(std::wstring* errorText) {
-    UpdateInfo info;
-    if (!CheckForUpdate(&info, errorText)) return false;
-    if (!info.updateAvailable) {
-        if (errorText) *errorText = L"Already running the latest version.";
-        return false;
-    }
-    const std::wstring destPath = GetModuleDirectory() + L"\\PrtEasyServer-Custom.new.exe";
-    if (!DownloadUpdate(info.downloadUrl, destPath, errorText)) return false;
-    if (!ScheduleUpdateReplacement(destPath, errorText)) return false;
-    return true;
-}

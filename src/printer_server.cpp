@@ -8,7 +8,6 @@
 #include "mdns_broadcaster.h"
 #include "lpd_server.h"
 #include "driver_probe.h"
-#include "updater.h"
 
 #include <winreg.h>
 #include <objbase.h>
@@ -2538,68 +2537,6 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
         return;
     }
 
-    // --- Auto-update endpoints --------------------------------------------
-    // GitHub-Releases based. The check is a plain GET; the apply endpoint
-    // downloads the new EXE, arms the replacement helper and exits the
-    // process shortly after the response has been sent (the helper restarts
-    // the app automatically). LAN-trust model matches the driver download
-    // endpoints, so no extra token here.
-    if (path == "/api/update/check") {
-        if (method != "GET") {
-            SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8",
-                             "Only GET is supported by /api/update/check");
-            return;
-        }
-        UpdateCheckResult result;
-        result.ok = CheckForUpdate(&result.info, &result.errorText);
-        LogEssential(FormatString(
-            UiText(L"Update check via web: current %s, latest %s%s%s",
-                   L"網頁更新檢查：目前 %s，最新 %s%s%s").c_str(),
-            result.info.currentVersion.c_str(), result.info.latestVersion.c_str(),
-            result.ok ? L"" : L", error: ",
-            result.ok ? L"" : result.errorText.c_str()));
-        std::ostringstream json;
-        json << "{\"ok\":" << (result.ok ? "true" : "false")
-             << ",\"current\":\"" << WideToUtf8(JsonEscape(result.info.currentVersion)) << "\""
-             << ",\"latest\":\"" << WideToUtf8(JsonEscape(result.info.latestVersion)) << "\""
-             << ",\"updateAvailable\":" << (result.ok && result.info.updateAvailable ? "true" : "false");
-        if (!result.ok) {
-            json << ",\"error\":\"" << WideToUtf8(JsonEscape(result.errorText)) << "\"";
-        }
-        json << "}";
-        SendHttpResponse(clientSocket, 200, "OK", "application/json; charset=utf-8", json.str());
-        return;
-    }
-
-    if (path == "/api/update/apply") {
-        if (method != "POST") {
-            SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8",
-                             "Only POST is supported by /api/update/apply");
-            return;
-        }
-        std::wstring updateError;
-        if (!PerformWebUpdate(&updateError)) {
-            LogEssential(FormatString(
-                UiText(L"Web-triggered update failed: %s",
-                       L"網頁觸發更新失敗：%s").c_str(),
-                updateError.c_str()));
-            SendHttpResponse(clientSocket, 500, "Internal Server Error", "text/plain; charset=utf-8",
-                             WideToUtf8(updateError.empty() ? std::wstring(L"Update failed.") : updateError));
-            return;
-        }
-        LogEssential(UiText(L"Web-triggered update installed; exiting now so the updater can swap the EXE and restart.",
-                            L"網頁觸發更新已就緒；程序即將退出，由更新器替換 EXE 並自動重啟。"));
-        SendHttpResponse(clientSocket, 200, "OK", "application/json; charset=utf-8",
-                         "{\"ok\":true,\"restarting\":true}");
-        // Leave the process after the response has gone out; the PowerShell
-        // helper waits for this exact PID, then swaps and restarts the EXE.
-        std::thread([]() {
-            ::Sleep(1200);
-            ::ExitProcess(0);
-        }).detach();
-        return;
-    }
-
     if (method != "GET") {
         SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8", "Only GET is supported");
         return;
@@ -2615,12 +2552,6 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
 
     if (path == "/scan" || path == "/scan/") {
         const std::string body = RenderScanPage();
-        SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
-        return;
-    }
-
-    if (path == "/update" || path == "/update/") {
-        const std::string body = RenderUpdatePage();
         SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
         return;
     }
@@ -5280,8 +5211,6 @@ std::string PrinterServer::RenderWebPage() const {
     html << "</div>";
     html << "<div style=\"margin-top:16px;\"><a class=\"button-link\" style=\"display:inline-flex;\" href=\"/scan\">"
          << HtmlEscape(WideToUtf8(localizer.Get(L"web_scan_link"))) << "</a></div>";
-    html << "<div style=\"margin-top:10px;\"><a class=\"button-link secondary\" style=\"display:inline-flex;\" href=\"/update\">"
-         << HtmlEscape(WideToUtf8(localizer.Get(L"web_update_link"))) << "</a></div>";
     html << "</section>";
     if (!entries.empty()) {
         // Batch download bar: tick printers (or select all), grab one BAT and
@@ -5483,107 +5412,6 @@ std::string PrinterServer::RenderScanPage() const {
              << "})();"
              << "</script>";
     }
-
-    html << "</main></body></html>";
-    return html.str();
-}
-
-std::string PrinterServer::RenderUpdatePage() const {
-    const AppConfig config = GetConfigCopy();
-    LocalizationManager localizer;
-    localizer.Initialize(config.language);
-    const bool traditionalChinese = (localizer.GetCurrentLanguage() == L"tw");
-    const bool simplifiedChinese = (localizer.GetCurrentLanguage() == L"zh-cn");
-    const std::string htmlLang = traditionalChinese ? "zh-Hant" : (simplifiedChinese ? "zh-Hans" : "en");
-
-    // Hard-coded trilingual strings, same approach as the scan page.
-    const auto T = [&](const char* en, const wchar_t* zh) -> std::string {
-        if (simplifiedChinese || traditionalChinese) return WideToUtf8(zh);
-        return en;
-    };
-    const std::string title = T("Update", L"更新");
-    const std::string heading = T("Software Update", L"软件更新");
-    const std::string eyebrow = T("PrtEasyServer", L"PrtEasyServer");
-    const std::string intro = T(
-        "Check GitHub Releases for a newer version of PrtEasyServer.",
-        L"检查 GitHub Releases 上是否有更新版本的 PrtEasyServer。");
-    const std::string currentLabel = T("Current version", L"当前版本");
-    const std::string latestLabel = T("Latest release", L"最新版本");
-    const std::string checkBtn = T("Check for updates", L"检查更新");
-    const std::string checkingText = T("Checking…", L"检查中…");
-    const std::string applyBtn = T("Download and install (restarts the app)", L"下载并安装（完成后自动重启）");
-    const std::string installingText = T("Update downloaded. The server will exit and restart automatically…",
-                                         L"更新包已下载，服务即将退出并自动重启…");
-    const std::string upToDate = T("Already the latest version.", L"已是最新版本。");
-    const std::string checkFailedPrefix = T("Check failed", L"检查失败");
-    const std::string applyFailedPrefix = T("Update failed", L"更新失败");
-    const std::string backLink = T("Back to printers", L"返回打印机列表");
-
-    std::ostringstream html;
-    html << "<!DOCTYPE html><html lang=\"" << htmlLang << "\"><head><meta charset=\"utf-8\">"
-         << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-         << "<title>" << title << "</title><style>"
-            "body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#173127;background:linear-gradient(150deg,#eff7ea,#f7fbff);}"
-            ".page{max-width:640px;margin:0 auto;padding:16px 0 28px;}"
-            ".hero,.card{background:rgba(255,255,255,.94);border:1px solid #d7e1d4;border-radius:24px;box-shadow:0 16px 40px rgba(21,54,39,.12);}"
-            ".hero{padding:28px 30px 26px;margin-bottom:22px;}"
-            ".hero h1{margin:16px 0 12px;font-size:42px;line-height:1.1;}"
-            ".hero p{margin:0;color:#527060;line-height:1.8;font-size:16px;}"
-            ".card{padding:22px 24px;}"
-            ".verline{display:flex;justify-content:space-between;gap:12px;font-size:16px;padding:10px 0;border-bottom:1px solid #e4ece5;}"
-            ".verline:last-of-type{border-bottom:none;}"
-            ".verline .k{color:#527060;}"
-            ".verline .v{font-weight:700;color:#14533d;}"
-            ".button-link{display:flex;justify-content:center;align-items:center;text-decoration:none;font-weight:700;padding:14px 16px;border-radius:14px;background:#267848;color:#fff;box-sizing:border-box;border:none;width:100%;font-size:16px;cursor:pointer;margin-top:20px;}"
-            ".button-link.secondary{background:#3f7d5e;}"
-            ".button-link:disabled{opacity:.5;cursor:not-allowed;}"
-            ".status{margin-top:14px;font-size:15px;color:#527060;min-height:22px;line-height:1.7;}"
-            ".status.err{color:#b32d2d;}"
-            ".back{margin-top:18px;}"
-            "a{color:#0f6c8b;}"
-            "@media (max-width:720px){.page{padding:12px;}.hero h1{font-size:34px;}}"
-            "</style></head><body><main class=\"page\">";
-
-    html << "<section class=\"hero\"><div class=\"badge\" style=\"display:inline-flex;padding:6px 14px;border-radius:999px;background:rgba(45,133,89,.10);border:1px solid #cfe0d2;color:#14533d;font-weight:700;\">"
-         << eyebrow << "</div><h1>" << heading << "</h1><p>" << intro << "</p></section>";
-
-    html << "<section class=\"card\">";
-    html << "<div class=\"verline\"><span class=\"k\">" << currentLabel << "</span><span class=\"v\" id=\"cur\">"
-         << HtmlEscape(WideToUtf8(kAppVersion)) << "</span></div>";
-    html << "<div class=\"verline\"><span class=\"k\">" << latestLabel << "</span><span class=\"v\" id=\"latest\">-</span></div>";
-    html << "<button class=\"button-link\" id=\"check-btn\">" << checkBtn << "</button>";
-    html << "<button class=\"button-link secondary\" id=\"apply-btn\" style=\"display:none;\">" << applyBtn << "</button>";
-    html << "<div class=\"status\" id=\"status\"></div>";
-    html << "<div class=\"back\"><a href=\"/\">← " << backLink << "</a></div>";
-    html << "</section>";
-
-    html << "<script>"
-         << "(function(){"
-         << "var checkBtn=document.getElementById('check-btn');"
-         << "var applyBtn=document.getElementById('apply-btn');"
-         << "var st=document.getElementById('status');"
-         << "var latest=document.getElementById('latest');"
-         << "function doCheck(){"
-         << "checkBtn.disabled=true;st.className='status';st.textContent=\"" << checkingText << "\";"
-         << "fetch('/api/update/check').then(function(r){return r.json();}).then(function(j){"
-         << "checkBtn.disabled=false;latest.textContent=j.latest||'-';"
-         << "if(!j.ok){st.className='status err';st.textContent=\"" << checkFailedPrefix << ": \"+(j.error||'');return;}"
-         << "if(j.updateAvailable){applyBtn.style.display='flex';st.textContent='';}"
-         << "else{applyBtn.style.display='none';st.textContent=\"" << upToDate << "\";}"
-         << "}).catch(function(e){checkBtn.disabled=false;st.className='status err';"
-         << "st.textContent=\"" << checkFailedPrefix << ": \"+e.message;});"
-         << "}"
-         << "checkBtn.addEventListener('click',doCheck);"
-         << "applyBtn.addEventListener('click',function(){"
-         << "applyBtn.disabled=true;st.className='status';st.textContent=\"" << installingText << "\";"
-         << "fetch('/api/update/apply',{method:'POST'}).then(function(r){"
-         << "if(!r.ok){return r.text().then(function(t){throw new Error(t);});}"
-         << "st.textContent=\"" << installingText << "\";"
-         << "}).catch(function(e){applyBtn.disabled=false;st.className='status err';"
-         << "st.textContent=\"" << applyFailedPrefix << ": \"+e.message;});"
-         << "});"
-         << "})();"
-         << "</script>";
 
     html << "</main></body></html>";
     return html.str();
