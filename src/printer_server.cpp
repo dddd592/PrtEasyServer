@@ -8,6 +8,7 @@
 #include "mdns_broadcaster.h"
 #include "lpd_server.h"
 #include "driver_probe.h"
+#include "updater.h"
 
 #include <winreg.h>
 #include <objbase.h>
@@ -23,6 +24,7 @@
 #include <map>
 #include <new>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 
@@ -384,6 +386,70 @@ std::string MakeAsciiDownloadName(const std::wstring& name) {
 
 std::string BuildHttpHeaderLine(const std::string& key, const std::string& value) {
     return key + ": " + value + "\r\n";
+}
+
+// Extracts a URL query parameter (after '?') from a raw request path, e.g.
+// "/api/scan?device=x&dpi=300". Returns an empty string when absent.
+std::string GetQueryParam(const std::string& path, const std::string& key) {
+    const std::size_t q = path.find('?');
+    if (q == std::string::npos) return std::string();
+    const std::string query = path.substr(q + 1);
+    const std::string needle = key + "=";
+    std::size_t pos = 0;
+    while (pos < query.size()) {
+        const std::size_t amp = query.find('&', pos);
+        const std::string pair = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+        if (pair.compare(0, needle.size(), needle) == 0) {
+            std::string value = pair.substr(needle.size());
+            // Percent-decode a couple of common cases.
+            std::string decoded;
+            for (std::size_t i = 0; i < value.size(); ++i) {
+                if (value[i] == '%' && i + 2 < value.size()) {
+                    const auto hex = [](char c) -> int {
+                        if (c >= '0' && c <= '9') return c - '0';
+                        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                        return -1;
+                    };
+                    const int hi = hex(value[i + 1]);
+                    const int lo = hex(value[i + 2]);
+                    if (hi >= 0 && lo >= 0) {
+                        decoded.push_back(static_cast<char>((hi << 4) | lo));
+                        i += 2;
+                        continue;
+                    }
+                }
+                decoded.push_back(value[i]);
+            }
+            return decoded;
+        }
+        pos = amp == std::string::npos ? query.size() : amp + 1;
+    }
+    return std::string();
+}
+
+// True for a tiny PJL control payload that carries no printable data:
+// client printer-management tools send "@PJL ..." status queries through
+// the RAW port. Queueing one leaves a phantom spooler job stuck in
+// "printing" and trips the 8-second no-output warning. Real PJL-wrapped
+// print jobs switch languages with "ENTER LANGUAGE", which is excluded.
+bool IsPjlStatusProbe(const std::vector<unsigned char>& data) {
+    constexpr std::size_t kMaxProbeBytes = 256;
+    if (data.empty() || data.size() > kMaxProbeBytes) {
+        return false;
+    }
+    std::string text;
+    text.reserve(data.size());
+    for (unsigned char ch : data) {
+        text.push_back(static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch));
+    }
+    if (text.find("@pjl") == std::string::npos) {
+        return false;
+    }
+    if (text.find("enter language") != std::string::npos) {
+        return false;
+    }
+    return true;
 }
 
 std::string DetectRawDataDescription(const std::vector<unsigned char>& data) {
@@ -857,6 +923,34 @@ void PrinterServer::Log(const std::wstring& message) const {
 }
 
 std::wstring PrinterServer::UiText(const std::wstring& english, const std::wstring& traditionalChinese) const {
+    // Taiwan -> mainland terminology (applied after glyph conversion; the
+    // LCMAP_SIMPLIFIED_CHINESE mapping only swaps character shapes, not
+    // vocabulary: 佇列 stays 伫列, not 队列).
+    static const std::vector<std::pair<std::wstring, std::wstring>> kTermMap = {
+        {L"\u4f47\u5217", L"\u961f\u5217"},                       // 佇列/伫列 -> 队列
+        {L"\u4f4d\u5143\u7d44", L"\u5b57\u8282"},                 // 位元組 -> 字节
+        {L"\u5370\u8868\u6a5f", L"\u6253\u5370\u673a"},           // 印表機 -> 打印机
+        {L"\u5217\u5370", L"\u6253\u5370"},                       // 列印 -> 打印
+        {L"\u4f3a\u670d\u5668", L"\u670d\u52a1\u5668"},           // 伺服器 -> 服务器
+        {L"\u8cc7\u6599\u593e", L"\u6587\u4ef6\u5939"},           // 資料夾 -> 文件夹
+        {L"\u6a94\u6848", L"\u6587\u4ef6"},                       // 檔案 -> 文件
+        {L"\u9810\u8a2d", L"\u9ed8\u8ba4"},                       // 預設 -> 默认
+        {L"\u9023\u63a5\u57e0", L"\u7aef\u53e3"},                 // 連接埠 -> 端口
+        {L"\u7db2\u8def", L"\u7f51\u7edc"},                       // 網路 -> 网络
+        {L"\u652f\u63f4", L"\u652f\u6301"},                       // 支援 -> 支持
+        {L"\u9a45\u52d5\u7a0b\u5f0f", L"\u9a71\u52a8\u7a0b\u5e8f"}, // 驅動程式 -> 驱动程序
+    };
+    auto convertTerms = [](const std::wstring& text) {
+        std::wstring result = text;
+        for (const auto& term : kTermMap) {
+            std::size_t pos = 0;
+            while ((pos = result.find(term.first, pos)) != std::wstring::npos) {
+                result.replace(pos, term.first.size(), term.second);
+                pos += term.second.size();
+            }
+        }
+        return result;
+    };
     std::lock_guard<std::mutex> lock(configMutex_);
     const std::wstring language = ToLowerCopy(Trim(config_.language));
     if (language == L"tw" || language == L"zh-tw") return traditionalChinese;
@@ -868,7 +962,7 @@ std::wstring PrinterServer::UiText(const std::wstring& english, const std::wstri
             if (::LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE,
                                 traditionalChinese.c_str(), -1, converted.data(), required, nullptr, nullptr, 0) > 0) {
                 if (!converted.empty() && converted.back() == L'\0') converted.pop_back();
-                return converted;
+                return convertTerms(converted);
             }
         }
     }
@@ -1415,6 +1509,19 @@ std::wstring PrinterServer::GetWebUrl() const {
         return L"http://" + ip;
     }
     return L"http://" + ip + L":" + std::to_wstring(port);
+}
+
+std::wstring PrinterServer::GetLogDirectory() const {
+    // Mirror AppendPersistentLogLine: prefer the exe-side logs folder and
+    // fall back to %LOCALAPPDATA% when the primary location is not writable.
+    const std::wstring primary = JoinPath(GetModuleDirectory(), L"logs");
+    if (EnsureDirectory(primary)) return primary;
+    const std::wstring localAppData = GetEnvVar(L"LOCALAPPDATA");
+    if (!localAppData.empty()) {
+        const std::wstring fallback = JoinPath(JoinPath(localAppData, L"PrtEasyServer"), L"logs");
+        if (EnsureDirectory(fallback)) return fallback;
+    }
+    return primary;
 }
 
 std::wstring PrinterServer::ResolveEffectiveMode(const std::wstring& printerName, const std::vector<unsigned char>& data) const {
@@ -1986,6 +2093,17 @@ void PrinterServer::HandleRawClientInner(SOCKET clientSocket, const sockaddr_sto
         return;
     }
 
+    if (IsPjlStatusProbe(data)) {
+        // Client printer-management software probing printer status via the
+        // RAW port. Not a print job: do not queue it (a queued probe stays
+        // "printing" forever and trips the 8-second no-output warning).
+        Log(FormatString(UiText(L"PJL status probe from %s (%u bytes) ignored - not a print job.",
+                                L"\u5df2\u5ffd\u7565\u4f86\u81ea %s \u7684 PJL \u72c0\u614b\u67e5\u8a62\uff08%u \u4f4d\u5143\u7d44\uff09\uff0c\u975e\u5217\u5370\u5de5\u4f5c\u3002").c_str(),
+                         clientLabel.c_str(),
+                         static_cast<unsigned int>(data.size())));
+        return;
+    }
+
     // Global memory budget: when too many payloads are already resident,
     // drop this job instead of pushing the server past the cap. The count
     // is released when this handler's byte guard goes out of scope.
@@ -2183,7 +2301,16 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
     }
 
     const std::string& method = requestData.method;
-    const std::string& path = requestData.path;
+    // Route matching uses the bare path only: strip any query string.
+    // Parameter extraction reads the full URL from requestData.path when
+    // needed (GetQueryParam), so the query stays available there. Without
+    // this, "POST /api/scan?device=..." never matches "path == /api/scan"
+    // and falls into the method-not-allowed fallback.
+    std::string path = requestData.path;
+    const std::size_t queryMark = path.find('?');
+    if (queryMark != std::string::npos) {
+        path.resize(queryMark);
+    }
 
     // "/api/printers" also starts with "/api/print", so it has to be
     // recognised first; otherwise the prefix match below swallows the
@@ -2301,6 +2428,178 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
         return;
     }
 
+    // --- Scan endpoints ---------------------------------------------------
+    // List local WIA scanners (GET) and run a scan (POST). Both share the
+    // print API token when one is configured, so a stray LAN client cannot
+    // drive the scanner.
+    if (path == "/api/scanners") {
+        if (method != "GET") {
+            SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8",
+                             "Only GET is supported by /api/scanners");
+            return;
+        }
+        std::wstring scanError;
+        const std::vector<ScannerDevice> scanners = EnumerateScanners(&scanError);
+        Log(FormatString(UiText(L"Scanner enumeration: %d device(s) found%s%s",
+                                L"掃描器枚舉：找到 %d 台設備%s%s").c_str(),
+                         static_cast<int>(scanners.size()),
+                         scanError.empty() ? L"" : L", error: ",
+                         scanError.empty() ? L"" : scanError.c_str()));
+        std::ostringstream json;
+        json << "{\"scanners\":[";
+        for (std::size_t i = 0; i < scanners.size(); ++i) {
+            if (i) json << ",";
+            json << "{\"id\":\"" << WideToUtf8(JsonEscape(scanners[i].id)) << "\","
+                 << "\"name\":\"" << WideToUtf8(JsonEscape(scanners[i].name)) << "\"}";
+        }
+        json << "]}";
+        SendHttpResponse(clientSocket, 200, "OK", "application/json; charset=utf-8", json.str());
+        return;
+    }
+
+    if (path == "/api/scan") {
+        if (method != "POST") {
+            SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8",
+                             "Only POST is supported by /api/scan");
+            return;
+        }
+        // Same token gate as the print API.
+        std::wstring expectedToken;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            expectedToken = config_.printApiToken;
+        }
+        if (!expectedToken.empty()) {
+            const std::string providedToken = GetHttpHeader(requestData.head, "X-Print-Token");
+            if (providedToken != WideToUtf8(expectedToken)) {
+                SendHttpResponse(clientSocket, 401, "Unauthorized", "text/plain; charset=utf-8",
+                                 "A valid X-Print-Token header is required.");
+                return;
+            }
+        }
+
+        ScanOptions options;
+        options.deviceId = Utf8ToWide(GetQueryParam(requestData.path, "device"));
+        const std::string dpiParam = GetQueryParam(requestData.path, "dpi");
+        const std::string colorParam = GetQueryParam(requestData.path, "color");
+        const std::string duplexParam = GetQueryParam(requestData.path, "duplex");
+        options.dpi = dpiParam.empty() ? 300 : std::atoi(dpiParam.c_str());
+        if (options.dpi < 75) options.dpi = 75;
+        if (options.dpi > 1200) options.dpi = 1200;
+        options.colorMode = colorParam.empty() ? 0 : std::atoi(colorParam.c_str());
+        if (options.colorMode < 0 || options.colorMode > 2) options.colorMode = 0;
+        options.duplex = (duplexParam == "1" || duplexParam == "true");
+
+        if (options.deviceId.empty()) {
+            SendHttpResponse(clientSocket, 400, "Bad Request", "text/plain; charset=utf-8",
+                             "Missing 'device' parameter.");
+            return;
+        }
+
+        std::vector<ScannedPage> pages;
+        std::wstring scanError;
+        if (!PerformScan(options, &pages, &scanError)) {
+            SendHttpResponse(clientSocket, 500, "Internal Server Error", "text/plain; charset=utf-8",
+                             WideToUtf8(scanError.empty() ? L"Scan failed." : scanError));
+            return;
+        }
+        if (pages.empty()) {
+            SendHttpResponse(clientSocket, 500, "Internal Server Error", "text/plain; charset=utf-8",
+                             "Scan produced no pages.");
+            return;
+        }
+
+        // Single page -> JPEG; multiple pages -> merged PDF.
+        const bool wantPdf = (GetQueryParam(requestData.path, "format") == "pdf") || pages.size() > 1;
+        std::vector<unsigned char> responseBytes;
+        std::string contentType;
+        std::string downloadName;
+        if (!wantPdf) {
+            responseBytes = pages[0].jpeg;
+            contentType = "image/jpeg";
+            downloadName = "scan.jpg";
+        } else {
+            std::vector<std::vector<unsigned char>> jpegs;
+            jpegs.reserve(pages.size());
+            for (const ScannedPage& page : pages) {
+                jpegs.push_back(page.jpeg);
+            }
+            responseBytes = BuildPdfFromJpegs(jpegs);
+            contentType = "application/pdf";
+            downloadName = "scan.pdf";
+        }
+
+        std::vector<std::pair<std::string, std::string>> headers;
+        headers.push_back({"Content-Disposition",
+                           "attachment; filename=\"" + MakeAsciiDownloadName(Utf8ToWide(downloadName)) +
+                           "\"; filename*=UTF-8''" + UrlEncode(downloadName)});
+        SendHttpResponse(clientSocket, 200, "OK", contentType,
+                         std::string(responseBytes.begin(), responseBytes.end()), headers);
+        return;
+    }
+
+    // --- Auto-update endpoints --------------------------------------------
+    // GitHub-Releases based. The check is a plain GET; the apply endpoint
+    // downloads the new EXE, arms the replacement helper and exits the
+    // process shortly after the response has been sent (the helper restarts
+    // the app automatically). LAN-trust model matches the driver download
+    // endpoints, so no extra token here.
+    if (path == "/api/update/check") {
+        if (method != "GET") {
+            SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8",
+                             "Only GET is supported by /api/update/check");
+            return;
+        }
+        UpdateCheckResult result;
+        result.ok = CheckForUpdate(&result.info, &result.errorText);
+        LogEssential(FormatString(
+            UiText(L"Update check via web: current %s, latest %s%s%s",
+                   L"網頁更新檢查：目前 %s，最新 %s%s%s").c_str(),
+            result.info.currentVersion.c_str(), result.info.latestVersion.c_str(),
+            result.ok ? L"" : L", error: ",
+            result.ok ? L"" : result.errorText.c_str()));
+        std::ostringstream json;
+        json << "{\"ok\":" << (result.ok ? "true" : "false")
+             << ",\"current\":\"" << WideToUtf8(JsonEscape(result.info.currentVersion)) << "\""
+             << ",\"latest\":\"" << WideToUtf8(JsonEscape(result.info.latestVersion)) << "\""
+             << ",\"updateAvailable\":" << (result.ok && result.info.updateAvailable ? "true" : "false");
+        if (!result.ok) {
+            json << ",\"error\":\"" << WideToUtf8(JsonEscape(result.errorText)) << "\"";
+        }
+        json << "}";
+        SendHttpResponse(clientSocket, 200, "OK", "application/json; charset=utf-8", json.str());
+        return;
+    }
+
+    if (path == "/api/update/apply") {
+        if (method != "POST") {
+            SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8",
+                             "Only POST is supported by /api/update/apply");
+            return;
+        }
+        std::wstring updateError;
+        if (!PerformWebUpdate(&updateError)) {
+            LogEssential(FormatString(
+                UiText(L"Web-triggered update failed: %s",
+                       L"網頁觸發更新失敗：%s").c_str(),
+                updateError.c_str()));
+            SendHttpResponse(clientSocket, 500, "Internal Server Error", "text/plain; charset=utf-8",
+                             WideToUtf8(updateError.empty() ? std::wstring(L"Update failed.") : updateError));
+            return;
+        }
+        LogEssential(UiText(L"Web-triggered update installed; exiting now so the updater can swap the EXE and restart.",
+                            L"網頁觸發更新已就緒；程序即將退出，由更新器替換 EXE 並自動重啟。"));
+        SendHttpResponse(clientSocket, 200, "OK", "application/json; charset=utf-8",
+                         "{\"ok\":true,\"restarting\":true}");
+        // Leave the process after the response has gone out; the PowerShell
+        // helper waits for this exact PID, then swaps and restarts the EXE.
+        std::thread([]() {
+            ::Sleep(1200);
+            ::ExitProcess(0);
+        }).detach();
+        return;
+    }
+
     if (method != "GET") {
         SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8", "Only GET is supported");
         return;
@@ -2310,6 +2609,18 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
 
     if (path == "/" || path == "/index.html") {
         const std::string body = RenderWebPage();
+        SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
+        return;
+    }
+
+    if (path == "/scan" || path == "/scan/") {
+        const std::string body = RenderScanPage();
+        SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
+        return;
+    }
+
+    if (path == "/update" || path == "/update/") {
+        const std::string body = RenderUpdatePage();
         SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
         return;
     }
@@ -3141,18 +3452,59 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
     return true;
 }
 
-bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstring* archivePath, std::wstring* errorText) {
-    // CAPT-class vendor drivers (Canon LBP2900/3000...) reject standard
-    // TCP/IP RAW ports on client machines, so a client driver package would
-    // be dead weight — clients get the inbox class driver via the setup
-    // script instead, and the server rasterises their PCL/PS stream.
-    if (entry.captClass) {
+// Configuration-only package for CAPT-class queues (Canon LBP2900/3000...):
+// the vendor driver cannot be used on clients, so the archive carries just
+// the queue preferences (DEVMODE + user-defined forms + driver registry
+// data) plus the helper EXE that applies them. The helper recreates the
+// forms (machine-global, driver-independent) and maps the standard public
+// DEVMODE fields onto whatever driver the client ended up with.
+bool CreateConfigOnlyArchive(const std::vector<unsigned char>& devmodeBlob,
+                             const std::vector<unsigned char>& formsBlob,
+                             const std::vector<unsigned char>& driverDataBlob,
+                             const std::wstring& archivePath,
+                             std::wstring* errorText) {
+    if (devmodeBlob.empty() && formsBlob.empty() && driverDataBlob.empty()) {
         if (errorText) {
-            *errorText = UiText(L"CAPT-class printer: the vendor driver rejects TCP/IP ports on clients; use the setup script (it installs an inbox class driver).",
-                                L"CAPT 類印表機：原廠驅動不支援用戶端 TCP/IP 連接埠，請使用安裝腳本（會自動改用系統內建類別驅動）。");
+            *errorText = L"The queue has no preferences to distribute.";
         }
         return false;
     }
+    const std::wstring tempRoot = JoinPath(GetEnvVar(L"TEMP").empty() ? L"C:\\Windows\\Temp" : GetEnvVar(L"TEMP"),
+                                           L"PrtEasyServer_cfg_" + std::to_wstring(::GetTickCount()));
+    const std::wstring tempFiles = JoinPath(tempRoot, L"files");
+    EnsureDirectory(tempFiles);
+    auto writeFile = [&tempFiles](const wchar_t* name, const std::vector<unsigned char>& blob) {
+        if (blob.empty()) {
+            // Only ship files that carry data: an empty forms/driverdata file
+            // would make the client helper log a confusing read-failure.
+            return;
+        }
+        std::ofstream out(JoinPath(tempFiles, name), std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(blob.data()),
+                      static_cast<std::streamsize>(blob.size()));
+        }
+    };
+    writeFile(L"printer_devmode.bin", devmodeBlob);
+    writeFile(L"printer_forms.bin", formsBlob);
+    writeFile(L"printer_driverdata.bin", driverDataBlob);
+    const std::wstring helperSource = JoinPath(GetModuleDirectory(), L"PrtEasyServer-DevmodeApply.exe");
+    if (FileExists(helperSource)) {
+        CopyFileW(helperSource.c_str(), JoinPath(tempFiles, L"PrtEasyServer-DevmodeApply.exe").c_str(), FALSE);
+    }
+    std::wstring zipError;
+    const bool ok = WriteZipArchiveForDirectory(tempFiles, archivePath, &zipError);
+    DeleteDirectoryTree(tempRoot);
+    if (!ok) {
+        if (errorText) {
+            *errorText = zipError.empty() ? L"ZIP archive creation failed for the configuration package." : zipError;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstring* archivePath, std::wstring* errorText) {
     std::lock_guard<std::mutex> lock(driverMutex_);
     const std::wstring finalPath = entry.driverArchivePath.empty() ? GetDriverArchivePath(entry.driverName) : entry.driverArchivePath;
     if (archivePath) {
@@ -3168,6 +3520,13 @@ bool PrinterServer::EnsureDriverArchive(const WebPrinterEntry& entry, std::wstri
     const std::wstring formsCachePath = finalPath + L".forms";
     const std::wstring driverDataCachePath = finalPath + L".driverdata";
     const std::wstring helperCachePath = finalPath + L".helper";
+
+    if (entry.captClass) {
+        // No sidecar caching: the package is tiny (payloads + helper) and is
+        // rebuilt on demand so queue preference changes go out immediately.
+        return CreateConfigOnlyArchive(devmodeBlob, formsBlob, driverDataBlob,
+                                       finalPath, errorText);
+    }
 
     if (FileExists(finalPath)) {
         bool upToDate = true;
@@ -3360,13 +3719,6 @@ void PrinterServer::DriverPackagingWorker() {
             continue;
         }
         seen.push_back(entry.driverArchiveName);
-
-        if (entry.captClass) {
-            Log(FormatString(UiText(L"Skipped driver packaging for %s: CAPT-class vendor drivers reject client TCP/IP ports; the client setup script installs an inbox class driver instead.",
-                                    L"略過 %s 的驅動封裝：CAPT 類原廠驅動不支援用戶端 TCP/IP 連接埠，用戶端安裝腳本會自動改用系統內建類別驅動。").c_str(),
-                             entry.driverName.c_str()));
-            continue;
-        }
 
         std::wstring archivePath;
         std::wstring errorText;
@@ -4096,17 +4448,13 @@ bool PrinterServer::BuildBatchDriverArchive(const std::vector<WebPrinterEntry>& 
                                             const std::wstring& zipPath,
                                             std::wstring* errorText) {
     // One merged archive; each selected printer keeps its own pkg_<n>/ sub
-    // folder (driver files + devmode/forms/driverdata payloads + helper EXE).
-    // The numbering must match BuildBatchInstallerBatchContent exactly, so
-    // CAPT-class printers consume a folder number even though they ship no
-    // payload (clients use an inbox class driver for them).
+    // folder (driver files + devmode/forms/driverdata payloads + helper EXE;
+    // CAPT-class printers ship a configuration-only package). The numbering
+    // must match BuildBatchInstallerBatchContent exactly.
     std::vector<std::pair<std::wstring, std::wstring>> sources;
     int position = 0;
     for (const WebPrinterEntry& entry : entries) {
         const int positionIndex = position++;
-        if (entry.captClass) {
-            continue;
-        }
         std::wstring archivePath;
         std::wstring archiveError;
         if (!EnsureDriverArchive(entry, &archivePath, &archiveError) || !FileExists(archivePath)) {
@@ -4140,9 +4488,7 @@ std::wstring PrinterServer::BuildBatchInstallerBatchContent(const std::vector<We
     std::vector<std::wstring> printerLines;
     int position = 0;
     for (const WebPrinterEntry& entry : entries) {
-        const std::wstring pkgFolder = entry.captClass
-                                           ? std::wstring()
-                                           : (L"pkg_" + std::to_wstring(position));
+        const std::wstring pkgFolder = L"pkg_" + std::to_wstring(position);
         ++position;
         std::wstring infName;
         DriverManifestInfo manifest;
@@ -4621,7 +4967,7 @@ foreach ($p in $printers) {
         $driverTempRoot = Join-Path -Path $batchTempRoot -ChildPath ([string]$p.pkgFolder)
         $packageExpanded = $batchExpanded
     } else {
-        # CAPT-class queue: no payload folder ships in the batch package.
+        # Legacy layout with no pkg folder (older packages): no payload.
         $driverTempRoot = Join-Path -Path $batchTempRoot -ChildPath 'pkg_absent'
         $packageExpanded = $false
     }
@@ -4871,9 +5217,7 @@ std::string PrinterServer::RenderWebPage() const {
             }
             cards << "<div class=\"actions\">";
             cards << "<a class=\"button-link\" href=\"/download/" << entry.index << ".bat\">" << downloadSetupLabel << "</a>";
-            if (!entry.captClass) {
-                cards << "<a class=\"button-link secondary\" href=\"/driver/" << entry.index << ".zip\">" << downloadDriverLabel << "</a>";
-            }
+            cards << "<a class=\"button-link secondary\" href=\"/driver/" << entry.index << ".zip\">" << downloadDriverLabel << "</a>";
             cards << "</div></section>";
         }
     }
@@ -4934,6 +5278,10 @@ std::string PrinterServer::RenderWebPage() const {
     html << "<span class=\"summary-pill\">" << accessLabel << ": " << webEntry << "</span>";
     html << "<span class=\"summary-pill\">" << countLabel << ": " << entries.size() << "</span>";
     html << "</div>";
+    html << "<div style=\"margin-top:16px;\"><a class=\"button-link\" style=\"display:inline-flex;\" href=\"/scan\">"
+         << HtmlEscape(WideToUtf8(localizer.Get(L"web_scan_link"))) << "</a></div>";
+    html << "<div style=\"margin-top:10px;\"><a class=\"button-link secondary\" style=\"display:inline-flex;\" href=\"/update\">"
+         << HtmlEscape(WideToUtf8(localizer.Get(L"web_update_link"))) << "</a></div>";
     html << "</section>";
     if (!entries.empty()) {
         // Batch download bar: tick printers (or select all), grab one BAT and
@@ -4992,6 +5340,251 @@ std::string PrinterServer::RenderWebPage() const {
              << "})();"
              << "</script>";
     }
+    html << "</main></body></html>";
+    return html.str();
+}
+
+std::string PrinterServer::RenderScanPage() const {
+    const AppConfig config = GetConfigCopy();
+    LocalizationManager localizer;
+    localizer.Initialize(config.language);
+    const bool traditionalChinese = (localizer.GetCurrentLanguage() == L"tw");
+    const bool simplifiedChinese = (localizer.GetCurrentLanguage() == L"zh-cn");
+    const std::string htmlLang = traditionalChinese ? "zh-Hant" : (simplifiedChinese ? "zh-Hans" : "en");
+
+    std::wstring scanError;
+    const std::vector<ScannerDevice> scanners = EnumerateScanners(&scanError);
+    const bool hasScanners = !scanners.empty();
+    if (!hasScanners) {
+        Log(L"Scan page: no scanners found" + (scanError.empty() ? std::wstring(L".") : (L", reason: " + scanError)));
+    }
+
+    // Hard-coded trilingual strings (this page is small enough to keep its
+    // strings inline instead of extending the localisation table).
+    const auto T = [&](const char* en, const wchar_t* zh) -> std::string {
+        if (simplifiedChinese || traditionalChinese) return WideToUtf8(zh);
+        return en;
+    };
+    const std::string title = T("Scan", L"扫描");
+    const std::string heading = T("Network Scan", L"网络扫描");
+    const std::string eyebrow = T("PrtEasyServer", L"PrtEasyServer");
+    const std::string intro = T(
+        "Drive the scanner attached to this computer from any device on the network.",
+        L"从局域网内任意设备驱动连接在本机上的扫描仪。");
+    const std::string scannerLabel = T("Scanner", L"扫描仪");
+    const std::string noScanner = T(
+        "No scanner detected. Connect a scanner (or multifunction printer) to this computer and install its driver first.",
+        L"未检测到扫描仪。请先将扫描仪（或多功能打印机）连接到本机并安装驱动。");
+    const std::string dpiLabel = T("Resolution", L"分辨率");
+    const std::string colorLabel = T("Color mode", L"颜色模式");
+    const std::string colorOpt0 = T("Color", L"彩色");
+    const std::string colorOpt1 = T("Grayscale", L"灰度");
+    const std::string colorOpt2 = T("Black & white", L"黑白");
+    const std::string duplexLabel = T("Use document feeder (ADF)", L"使用进纸器 (ADF)");
+    const std::string scanBtn = T("Start scan", L"开始扫描");
+    const std::string scanningText = T("Scanning…", L"扫描中…");
+    const std::string downloadHint = T(
+        "When the scan completes it downloads automatically.",
+        L"扫描完成后会自动下载。");
+    const std::string errorPrefix = T("Scan failed", L"扫描失败");
+    const std::string backLink = T("Back to printers", L"返回打印机列表");
+    const std::string tokenNote = T(
+        "The scan API shares the print API token (X-Print-Token) when one is set.",
+        L"扫描接口与打印接口共用令牌（X-Print-Token，若已设置）。");
+
+    std::ostringstream html;
+    html << "<!DOCTYPE html><html lang=\"" << htmlLang << "\"><head><meta charset=\"utf-8\">"
+         << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+         << "<title>" << title << "</title><style>"
+            "body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#173127;background:linear-gradient(150deg,#eff7ea,#f7fbff);}"
+            ".page{max-width:760px;margin:0 auto;padding:16px 0 28px;}"
+            ".hero,.card{background:rgba(255,255,255,.94);border:1px solid #d7e1d4;border-radius:24px;box-shadow:0 16px 40px rgba(21,54,39,.12);}"
+            ".hero{padding:28px 30px 26px;margin-bottom:22px;}"
+            ".hero h1{margin:16px 0 12px;font-size:42px;line-height:1.1;}"
+            ".hero p{margin:0;color:#527060;line-height:1.8;font-size:16px;}"
+            ".card{padding:22px 24px;}"
+            "label{display:block;font-weight:700;color:#14533d;margin:18px 0 6px;font-size:15px;}"
+            "select,input[type=number]{width:100%;padding:11px 12px;border:1px solid #c9d8cd;border-radius:10px;font-size:15px;color:#173127;background:#fff;box-sizing:border-box;}"
+            ".row{display:flex;gap:16px;flex-wrap:wrap;}"
+            ".row>div{flex:1;min-width:140px;}"
+            ".check{display:flex;align-items:center;gap:8px;margin-top:18px;font-weight:600;color:#234c39;}"
+            ".check input{width:17px;height:17px;accent-color:#267848;}"
+            ".button-link{display:flex;justify-content:center;align-items:center;text-decoration:none;font-weight:700;padding:14px 16px;border-radius:14px;background:#267848;color:#fff;box-sizing:border-box;border:none;width:100%;font-size:16px;cursor:pointer;margin-top:20px;}"
+            ".button-link:disabled{opacity:.5;cursor:not-allowed;}"
+            ".status{margin-top:14px;font-size:15px;color:#527060;min-height:22px;}"
+            ".status.err{color:#b32d2d;}"
+            ".back{margin-top:18px;}"
+            "a{color:#0f6c8b;}"
+            ".note{margin-top:14px;font-size:13px;color:#527060;line-height:1.7;}"
+            "@media (max-width:720px){.page{padding:12px;}.hero h1{font-size:34px;}}"
+            "</style></head><body><main class=\"page\">";
+
+    html << "<section class=\"hero\"><div class=\"badge\" style=\"display:inline-flex;padding:6px 14px;border-radius:999px;background:rgba(45,133,89,.10);border:1px solid #cfe0d2;color:#14533d;font-weight:700;\">"
+         << eyebrow << "</div><h1>" << heading << "</h1><p>" << intro << "</p></section>";
+
+    html << "<section class=\"card\">";
+    if (!hasScanners) {
+        html << "<p style=\"color:#527060;line-height:1.8;\">" << noScanner << "</p>";
+        if (!scanError.empty()) {
+            html << "<p class=\"note\">" << HtmlEscape(WideToUtf8(scanError)) << "</p>";
+        }
+    } else {
+        html << "<label>" << scannerLabel << "</label><select id=\"scanner\">";
+        for (const ScannerDevice& device : scanners) {
+            html << "<option value=\"" << HtmlEscape(WideToUtf8(device.id)) << "\">"
+                 << HtmlEscape(WideToUtf8(device.name)) << "</option>";
+        }
+        html << "</select>";
+
+        html << "<div class=\"row\">";
+        html << "<div><label>" << dpiLabel << "</label><select id=\"dpi\">"
+             << "<option value=\"150\">150</option><option value=\"300\" selected>300</option>"
+             << "<option value=\"600\">600</option></select></div>";
+        html << "<div><label>" << colorLabel << "</label><select id=\"color\">"
+             << "<option value=\"0\" selected>" << colorOpt0 << "</option>"
+             << "<option value=\"1\">" << colorOpt1 << "</option>"
+             << "<option value=\"2\">" << colorOpt2 << "</option></select></div>";
+        html << "</div>";
+
+        html << "<label class=\"check\"><input type=\"checkbox\" id=\"duplex\"><span>" << duplexLabel << "</span></label>";
+
+        html << "<button class=\"button-link\" id=\"scan-btn\">" << scanBtn << "</button>";
+        html << "<div class=\"status\" id=\"status\"></div>";
+        html << "<div class=\"note\">" << downloadHint << "</div>";
+    }
+    html << "<div class=\"note\">" << tokenNote << "</div>";
+    html << "<div class=\"back\"><a href=\"/\">← " << backLink << "</a></div>";
+    html << "</section>";
+
+    if (hasScanners) {
+        html << "<script>"
+             << "(function(){"
+             << "var btn=document.getElementById('scan-btn');"
+             << "var st=document.getElementById('status');"
+             << "btn.addEventListener('click',function(){"
+             << "var dev=document.getElementById('scanner').value;"
+             << "var dpi=document.getElementById('dpi').value;"
+             << "var color=document.getElementById('color').value;"
+             << "var dup=document.getElementById('duplex').checked?'1':'0';"
+             << "btn.disabled=true;st.className='status';st.textContent=\"" << scanningText << "\";"
+             << "var url='/api/scan?device='+encodeURIComponent(dev)+'&dpi='+dpi+'&color='+color+'&duplex='+dup;"
+             << "fetch(url,{method:'POST'}).then(function(r){"
+             << "if(!r.ok){return r.text().then(function(t){throw new Error(t);});}"
+             << "var ct=r.headers.get('Content-Type')||'image/jpeg';"
+             << "return r.blob().then(function(b){return {b:b,ct:ct};});"
+             << "}).then(function(o){"
+             << "var a=document.createElement('a');a.href=URL.createObjectURL(o.b);"
+             << "a.download=(o.ct.indexOf('pdf')>=0)?'scan.pdf':'scan.jpg';document.body.appendChild(a);a.click();a.remove();"
+             << "st.textContent=\"" << downloadHint << "\";btn.disabled=false;"
+             << "}).catch(function(e){"
+             << "st.className='status err';st.textContent=\"" << errorPrefix << ": \"+e.message;btn.disabled=false;"
+             << "});"
+             << "});"
+             << "})();"
+             << "</script>";
+    }
+
+    html << "</main></body></html>";
+    return html.str();
+}
+
+std::string PrinterServer::RenderUpdatePage() const {
+    const AppConfig config = GetConfigCopy();
+    LocalizationManager localizer;
+    localizer.Initialize(config.language);
+    const bool traditionalChinese = (localizer.GetCurrentLanguage() == L"tw");
+    const bool simplifiedChinese = (localizer.GetCurrentLanguage() == L"zh-cn");
+    const std::string htmlLang = traditionalChinese ? "zh-Hant" : (simplifiedChinese ? "zh-Hans" : "en");
+
+    // Hard-coded trilingual strings, same approach as the scan page.
+    const auto T = [&](const char* en, const wchar_t* zh) -> std::string {
+        if (simplifiedChinese || traditionalChinese) return WideToUtf8(zh);
+        return en;
+    };
+    const std::string title = T("Update", L"更新");
+    const std::string heading = T("Software Update", L"软件更新");
+    const std::string eyebrow = T("PrtEasyServer", L"PrtEasyServer");
+    const std::string intro = T(
+        "Check GitHub Releases for a newer version of PrtEasyServer.",
+        L"检查 GitHub Releases 上是否有更新版本的 PrtEasyServer。");
+    const std::string currentLabel = T("Current version", L"当前版本");
+    const std::string latestLabel = T("Latest release", L"最新版本");
+    const std::string checkBtn = T("Check for updates", L"检查更新");
+    const std::string checkingText = T("Checking…", L"检查中…");
+    const std::string applyBtn = T("Download and install (restarts the app)", L"下载并安装（完成后自动重启）");
+    const std::string installingText = T("Update downloaded. The server will exit and restart automatically…",
+                                         L"更新包已下载，服务即将退出并自动重启…");
+    const std::string upToDate = T("Already the latest version.", L"已是最新版本。");
+    const std::string checkFailedPrefix = T("Check failed", L"检查失败");
+    const std::string applyFailedPrefix = T("Update failed", L"更新失败");
+    const std::string backLink = T("Back to printers", L"返回打印机列表");
+
+    std::ostringstream html;
+    html << "<!DOCTYPE html><html lang=\"" << htmlLang << "\"><head><meta charset=\"utf-8\">"
+         << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+         << "<title>" << title << "</title><style>"
+            "body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#173127;background:linear-gradient(150deg,#eff7ea,#f7fbff);}"
+            ".page{max-width:640px;margin:0 auto;padding:16px 0 28px;}"
+            ".hero,.card{background:rgba(255,255,255,.94);border:1px solid #d7e1d4;border-radius:24px;box-shadow:0 16px 40px rgba(21,54,39,.12);}"
+            ".hero{padding:28px 30px 26px;margin-bottom:22px;}"
+            ".hero h1{margin:16px 0 12px;font-size:42px;line-height:1.1;}"
+            ".hero p{margin:0;color:#527060;line-height:1.8;font-size:16px;}"
+            ".card{padding:22px 24px;}"
+            ".verline{display:flex;justify-content:space-between;gap:12px;font-size:16px;padding:10px 0;border-bottom:1px solid #e4ece5;}"
+            ".verline:last-of-type{border-bottom:none;}"
+            ".verline .k{color:#527060;}"
+            ".verline .v{font-weight:700;color:#14533d;}"
+            ".button-link{display:flex;justify-content:center;align-items:center;text-decoration:none;font-weight:700;padding:14px 16px;border-radius:14px;background:#267848;color:#fff;box-sizing:border-box;border:none;width:100%;font-size:16px;cursor:pointer;margin-top:20px;}"
+            ".button-link.secondary{background:#3f7d5e;}"
+            ".button-link:disabled{opacity:.5;cursor:not-allowed;}"
+            ".status{margin-top:14px;font-size:15px;color:#527060;min-height:22px;line-height:1.7;}"
+            ".status.err{color:#b32d2d;}"
+            ".back{margin-top:18px;}"
+            "a{color:#0f6c8b;}"
+            "@media (max-width:720px){.page{padding:12px;}.hero h1{font-size:34px;}}"
+            "</style></head><body><main class=\"page\">";
+
+    html << "<section class=\"hero\"><div class=\"badge\" style=\"display:inline-flex;padding:6px 14px;border-radius:999px;background:rgba(45,133,89,.10);border:1px solid #cfe0d2;color:#14533d;font-weight:700;\">"
+         << eyebrow << "</div><h1>" << heading << "</h1><p>" << intro << "</p></section>";
+
+    html << "<section class=\"card\">";
+    html << "<div class=\"verline\"><span class=\"k\">" << currentLabel << "</span><span class=\"v\" id=\"cur\">"
+         << HtmlEscape(WideToUtf8(kAppVersion)) << "</span></div>";
+    html << "<div class=\"verline\"><span class=\"k\">" << latestLabel << "</span><span class=\"v\" id=\"latest\">-</span></div>";
+    html << "<button class=\"button-link\" id=\"check-btn\">" << checkBtn << "</button>";
+    html << "<button class=\"button-link secondary\" id=\"apply-btn\" style=\"display:none;\">" << applyBtn << "</button>";
+    html << "<div class=\"status\" id=\"status\"></div>";
+    html << "<div class=\"back\"><a href=\"/\">← " << backLink << "</a></div>";
+    html << "</section>";
+
+    html << "<script>"
+         << "(function(){"
+         << "var checkBtn=document.getElementById('check-btn');"
+         << "var applyBtn=document.getElementById('apply-btn');"
+         << "var st=document.getElementById('status');"
+         << "var latest=document.getElementById('latest');"
+         << "function doCheck(){"
+         << "checkBtn.disabled=true;st.className='status';st.textContent=\"" << checkingText << "\";"
+         << "fetch('/api/update/check').then(function(r){return r.json();}).then(function(j){"
+         << "checkBtn.disabled=false;latest.textContent=j.latest||'-';"
+         << "if(!j.ok){st.className='status err';st.textContent=\"" << checkFailedPrefix << ": \"+(j.error||'');return;}"
+         << "if(j.updateAvailable){applyBtn.style.display='flex';st.textContent='';}"
+         << "else{applyBtn.style.display='none';st.textContent=\"" << upToDate << "\";}"
+         << "}).catch(function(e){checkBtn.disabled=false;st.className='status err';"
+         << "st.textContent=\"" << checkFailedPrefix << ": \"+e.message;});"
+         << "}"
+         << "checkBtn.addEventListener('click',doCheck);"
+         << "applyBtn.addEventListener('click',function(){"
+         << "applyBtn.disabled=true;st.className='status';st.textContent=\"" << installingText << "\";"
+         << "fetch('/api/update/apply',{method:'POST'}).then(function(r){"
+         << "if(!r.ok){return r.text().then(function(t){throw new Error(t);});}"
+         << "st.textContent=\"" << installingText << "\";"
+         << "}).catch(function(e){applyBtn.disabled=false;st.className='status err';"
+         << "st.textContent=\"" << applyFailedPrefix << ": \"+e.message;});"
+         << "});"
+         << "})();"
+         << "</script>";
+
     html << "</main></body></html>";
     return html.str();
 }

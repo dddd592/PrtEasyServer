@@ -3,6 +3,9 @@
 #include "localization.h"
 #include "printer_server.h"
 
+struct UpdateCheckResult;
+struct UpdateDownloadResult;
+
 class MainWindow {
 public:
     MainWindow(HINSTANCE instance, bool autoStart);
@@ -17,6 +20,9 @@ private:
     static constexpr UINT kMsgTrayIcon = WM_APP + 2;
     static constexpr UINT kMsgHideToTray = WM_APP + 3;
     static constexpr UINT kMsgFinalizeUi = WM_APP + 4;
+    static constexpr UINT kMsgUpdateCheck = WM_APP + 5;
+    static constexpr UINT kMsgUpdateFound = WM_APP + 6;
+    static constexpr UINT kMsgUpdateDownloaded = WM_APP + 7;
 
     enum ControlId {
         IdTabControl = 1001,
@@ -34,6 +40,7 @@ private:
         IdStartButton,
         IdStopButton,
         IdOpenWebButton,
+        IdOpenLogFolderButton,
         IdAddStartupButton,
         IdRemoveStartupButton,
         IdLogEdit,
@@ -43,6 +50,7 @@ private:
         IdLogLevelCombo,
         IdAboutGithubLink,
         IdAboutForkLink,
+        IdCheckUpdateButton,
         IdEnableLpdCheck,
         IdLpdPortEdit,
         IdEnableMdnsCheck,
@@ -98,10 +106,16 @@ private:
     void OnStartServer();
     void OnStopServer();
     void OnOpenWeb();
+    void OnOpenLogFolder();
     void OnAddStartup();
     void OnRemoveStartup();
     void OnApplyLanguage();
     void RestartApplication(bool restoreServer);
+    // GitHub-Releases auto-update: silent check at startup (popup only when a
+    // newer version exists), manual check via the About-page button.
+    void StartUpdateCheck(bool showNoUpdatePopup);
+    void OnUpdateCheckResult(UpdateCheckResult* result, bool showNoUpdatePopup);
+    void OnUpdateDownloadResult(UpdateDownloadResult* result);
 
     void AddTrayIcon();
     void RemoveTrayIcon();
@@ -161,6 +175,7 @@ private:
     HWND startButton_ = nullptr;
     HWND stopButton_ = nullptr;
     HWND openWebButton_ = nullptr;
+    HWND openLogFolderButton_ = nullptr;
     HWND serverStatusStatic_ = nullptr;
     HWND statusDetailsStatic_ = nullptr;
 
@@ -191,4 +206,5 @@ private:
     HWND aboutLegacyUrlStatic_ = nullptr;
     HWND aboutLegacy2Link_ = nullptr;
     HWND aboutSummaryStatic_ = nullptr;
+    HWND checkUpdateButton_ = nullptr;
 };

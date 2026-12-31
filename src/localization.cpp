@@ -35,6 +35,8 @@ StringMap BuildBaseEnglishStrings() {
         {L"frame_server_control", L"Server Control"},
         {L"frame_autostart", L"Windows Startup"},
         {L"frame_server_logs", L"Server Logs"},
+        {L"button_open_log_folder", L"Open Log Folder"},
+        {L"log_open_folder_failed", L"Failed to open the log folder."},
         {L"status_running", L"[OK] Server is running"},
         {L"status_stopped", L"[STOP] Server is stopped"},
         {L"startup_enabled", L"[OK] Added to Windows startup"},
@@ -60,7 +62,7 @@ StringMap BuildBaseEnglishStrings() {
         {L"language_option_tw", L"繁體中文"},
         {L"language_option_en", L"English"},
         {L"frame_about", L"About"},
-        {L"about_text", L"PrtEasyServer - Windows Network Print Server\r\nVersion 2.4.0\r\n\r\nC++ x64 edition for Windows 7 / 10 / 11.\r\nSupports RAW 9100 print sharing and a built-in setup web page."},
+        {L"about_text", L"PrtEasyServer - Windows Network Print Server\r\nVersion 2.4.1\r\n\r\nC++ x64 edition for Windows 7 / 10 / 11.\r\nSupports RAW 9100 print sharing and a built-in setup web page."},
         {L"tray_show_window", L"Show Window"},
         {L"tray_hide_window", L"Hide Window"},
         {L"tray_quit", L"Quit"},
@@ -144,8 +146,20 @@ StringMap BuildBaseEnglishStrings() {
         {L"installer_multi_title", L"Batch setup finished"},
         {L"installer_multi_body", L"{0} printer(s) installed successfully; {1} failed."},
         {L"installer_multi_fail", L" Failed printers: "},
-        {L"web_capt_note", L"CAPT-class printer (e.g. Canon LBP2900): the vendor driver rejects TCP/IP ports on clients, so no driver package is offered. Just run the setup script - it installs the built-in Microsoft PS Class Driver automatically, and the server rasterises the print stream."},
+        {L"web_capt_note", L"CAPT-class printer (e.g. Canon LBP2900): the vendor driver rejects TCP/IP ports on clients, so the package carries configuration only. The setup script installs the built-in Microsoft PS Class Driver automatically, syncs the server's paper forms and standard print defaults (paper size, orientation, copies...); vendor-private Canon options stay effective on the server side, where the final output is produced."},
         {L"web_footer_note", L"Note: your browser may block downloads. Click \"Keep\" to continue."},
+        {L"web_scan_link", L"Scan (network scanner)"},
+        {L"web_update_link", L"Check for updates"},
+        {L"button_check_update", L"Check for updates"},
+        {L"update_checking_log", L"Checking for updates..."},
+        {L"update_found_log", L"New version %s found."},
+        {L"update_none_log", L"Already the latest version (%s)."},
+        {L"update_check_failed", L"Update check failed: %s"},
+        {L"update_available_prompt", L"Version %s is available (current version %s).\r\n\r\nDownload and install it now?\r\nThe application restarts automatically once the update is in place."},
+        {L"update_downloading", L"Downloading update %s ..."},
+        {L"update_download_failed", L"Update download failed: %s"},
+        {L"update_restarting", L"Update ready. The application exits now; the updater swaps the EXE and restarts it automatically. A rollback copy is kept as *.old.exe."},
+        {L"update_apply_failed", L"Failed to schedule the update: %s"},
         {L"web_empty_title", L"No printers configured"},
         {L"web_empty_body", L"Open the desktop app, add a printer entry, and start the server."},
         {L"web_api_heading", L"Print API"},
@@ -186,6 +200,8 @@ StringMap BuildBaseTraditionalChineseStrings() {
         {L"frame_server_control", L"伺服器控制"},
         {L"frame_autostart", L"開機自動啟動"},
         {L"frame_server_logs", L"伺服器日誌"},
+        {L"button_open_log_folder", L"開啟日誌資料夾"},
+        {L"log_open_folder_failed", L"無法開啟日誌資料夾。"},
         {L"status_running", L"[OK] 伺服器運行中"},
         {L"status_stopped", L"[STOP] 伺服器已停止"},
         {L"startup_enabled", L"[OK] 已加入開機自動啟動"},
@@ -211,7 +227,7 @@ StringMap BuildBaseTraditionalChineseStrings() {
         {L"language_option_tw", L"繁體中文"},
         {L"language_option_en", L"English"},
         {L"frame_about", L"關於"},
-        {L"about_text", L"PrtEasyServer - Windows 網路印表機伺服器\r\n版本 2.4.0\r\n\r\nC++ x64 版本，支援 Windows 7 / 10 / 11。\r\n提供 RAW 9100 列印分享與內建安裝設定網頁。"},
+        {L"about_text", L"PrtEasyServer - Windows 網路印表機伺服器\r\n版本 2.4.1\r\n\r\nC++ x64 版本，支援 Windows 7 / 10 / 11。\r\n提供 RAW 9100 列印分享與內建安裝設定網頁。"},
         {L"tray_show_window", L"顯示視窗"},
         {L"tray_hide_window", L"隱藏視窗"},
         {L"tray_quit", L"結束程式"},
@@ -295,8 +311,20 @@ StringMap BuildBaseTraditionalChineseStrings() {
         {L"installer_multi_title", L"批次安裝完成"},
         {L"installer_multi_body", L"已成功安裝 {0} 台印表機；{1} 台失敗。"},
         {L"installer_multi_fail", L"失敗印表機："},
-        {L"web_capt_note", L"CAPT 類印表機（如佳能 LBP2900）：原廠驅動不支援用戶端的 TCP/IP 連接埠，故不提供驅動程式封裝。直接執行安裝腳本即可，會自動改用系統內建的 Microsoft PS Class Driver，由伺服器完成光柵化。"},
+        {L"web_capt_note", L"CAPT 類印表機（如佳能 LBP2900）：原廠驅動不支援用戶端的 TCP/IP 連接埠，故安裝包僅攜帶配置資訊。安裝腳本會自動改用系統內建的 Microsoft PS Class Driver，並同步伺服器的紙型與標準列印預設值（紙張、方向、份數等）；佳能私有進階選項在伺服器端生效，由伺服器完成最終輸出。"},
         {L"web_footer_note", L"注意：下載檔案可能會被瀏覽器阻擋，可點「保留」繼續完成下載。"},
+        {L"web_scan_link", L"掃描（網路掃描器）"},
+        {L"web_update_link", L"檢查更新"},
+        {L"button_check_update", L"檢查更新"},
+        {L"update_checking_log", L"正在檢查更新..."},
+        {L"update_found_log", L"發現新版本 %s。"},
+        {L"update_none_log", L"已是最新版本（%s）。"},
+        {L"update_check_failed", L"檢查更新失敗：%s"},
+        {L"update_available_prompt", L"有新版本 %s 可用（目前版本 %s）。\r\n\r\n要立即下載並安裝嗎？\r\n更新完成後程式會自動重啟。"},
+        {L"update_downloading", L"正在下載更新 %s ..."},
+        {L"update_download_failed", L"下載更新失敗：%s"},
+        {L"update_restarting", L"更新包已就緒。程式即將退出，更新器會自動替換 EXE 並重啟；舊版已備份為 *.old.exe。"},
+        {L"update_apply_failed", L"安排更新失敗：%s"},
         {L"web_empty_title", L"目前沒有印表機設定"},
         {L"web_empty_body", L"請先在桌面程式新增印表機設定並啟動伺服器。"},
         {L"web_api_heading", L"列印 API"},
@@ -337,6 +365,8 @@ StringMap BuildBaseSimplifiedChineseStrings() {
         {L"frame_server_control", L"服务器控制"},
         {L"frame_autostart", L"开机自动启动"},
         {L"frame_server_logs", L"服务器日志"},
+        {L"button_open_log_folder", L"打开日志文件夹"},
+        {L"log_open_folder_failed", L"无法打开日志文件夹。"},
         {L"status_running", L"[OK] 服务器运行中"},
         {L"status_stopped", L"[STOP] 服务器已停止"},
         {L"startup_enabled", L"[OK] 已加入开机自动启动"},
@@ -362,7 +392,7 @@ StringMap BuildBaseSimplifiedChineseStrings() {
         {L"language_option_tw", L"繁体中文"},
         {L"language_option_en", L"English"},
         {L"frame_about", L"关于"},
-        {L"about_text", L"PrtEasyServer - Windows 网络打印机服务器\n版本 2.4.0\n\nC++ x64 版本，支援 Windows 7 / 10 / 11。\n提供 RAW 9100 打印分享与内建安装设置网页。"},
+        {L"about_text", L"PrtEasyServer - Windows 网络打印机服务器\n版本 2.4.1\n\nC++ x64 版本，支援 Windows 7 / 10 / 11。\n提供 RAW 9100 打印分享与内建安装设置网页。"},
         {L"tray_show_window", L"显示视窗"},
         {L"tray_hide_window", L"隐藏视窗"},
         {L"tray_quit", L"结束程式"},
@@ -446,8 +476,20 @@ StringMap BuildBaseSimplifiedChineseStrings() {
         {L"installer_multi_title", L"批量安装完成"},
         {L"installer_multi_body", L"已成功安装 {0} 台打印机；{1} 台失败。"},
         {L"installer_multi_fail", L"失败打印机："},
-        {L"web_capt_note", L"CAPT 类打印机（如佳能 LBP2900）：原厂驱动不支持客户端的 TCP/IP 端口，故不提供驱动程序封装。直接运行安装脚本即可，会自动改用系统内置的 Microsoft PS Class Driver，由服务器完成光栅化。"},
+        {L"web_capt_note", L"CAPT 类打印机（如佳能 LBP2900）：原厂驱动不支持客户端的 TCP/IP 端口，故安装包仅携带配置信息。安装脚本会自动改用系统内置的 Microsoft PS Class Driver，并同步服务器的纸型与标准打印默认值（纸张、方向、份数等）；佳能私有高级选项在服务器端生效，由服务器完成最终输出。"},
         {L"web_footer_note", L"注意：下载文件可能会被浏览器阻挡，可点「保留」继续完成下载。"},
+        {L"web_scan_link", L"扫描（网络扫描器）"},
+        {L"web_update_link", L"检查更新"},
+        {L"button_check_update", L"检查更新"},
+        {L"update_checking_log", L"正在检查更新..."},
+        {L"update_found_log", L"发现新版本 %s。"},
+        {L"update_none_log", L"已是最新版本（%s）。"},
+        {L"update_check_failed", L"检查更新失败：%s"},
+        {L"update_available_prompt", L"有新版本 %s 可用（当前版本 %s）。\r\n\r\n要立即下载并安装吗？\r\n更新完成后程序会自动重启。"},
+        {L"update_downloading", L"正在下载更新 %s ..."},
+        {L"update_download_failed", L"下载更新失败：%s"},
+        {L"update_restarting", L"更新包已就绪。程序即将退出，更新器会自动替换 EXE 并重启；旧版已备份为 *.old.exe。"},
+        {L"update_apply_failed", L"安排更新失败：%s"},
         {L"web_empty_title", L"目前没有打印机设置"},
         {L"web_empty_body", L"请先在桌面程式新增打印机设置并启动服务器。"},
         {L"web_api_heading", L"打印 API"},
@@ -578,7 +620,11 @@ std::wstring LocalizationManager::NormalizeLanguageCode(const std::wstring& valu
     }
     normalized = safe;
     if (normalized.empty()) {
-        return L"en";
+        // Keep empty input empty: callers rely on an empty result to trigger
+        // auto-detection (ConfigStore::Load) or to skip unknown entries.
+        // Returning "en" here silently overrode the "language": "" template
+        // and disabled first-run locale detection.
+        return normalized;
     }
     if (normalized == L"zh-cn" || normalized == L"zh-sg" || normalized == L"zh-hans" || normalized == L"zh-hans-cn" || normalized == L"zh-hans-sg") {
         return L"zh-cn";
@@ -622,7 +668,9 @@ std::wstring LocalizationManager::DetectDefaultLanguage() {
             break;
     }
 
-    return L"en";
+    // User request: default to Simplified Chinese for unrecognised locales
+    // (only Traditional-Chinese locales pick "tw"; everything else zh-cn).
+    return L"zh-cn";
 }
 
 std::vector<std::wstring> LocalizationManager::GetSupportedLanguages() {

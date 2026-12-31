@@ -4,6 +4,7 @@
 #include "config.h"
 #include "driver_probe.h"
 #include "render_engine.h"
+#include "scanner.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -60,6 +61,7 @@ public:
     void Stop();
     bool IsRunning() const;
     std::wstring GetWebUrl() const;
+    std::wstring GetLogDirectory() const;
 
     std::vector<std::wstring> EnumerateInstalledPrinters() const;
     PrinterDetails QueryPrinterDetails(const std::wstring& printerName) const;
@@ -123,6 +125,8 @@ private:
                                  const std::wstring& zipPath,
                                  std::wstring* errorText);
     std::string RenderWebPage() const;
+    std::string RenderScanPage() const;
+    std::string RenderUpdatePage() const;
 
     void RawAcceptLoop(ListenerContext* listener);
     // SEH-guarded entries. Access violations are structured exceptions that

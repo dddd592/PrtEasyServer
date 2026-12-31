@@ -4,7 +4,11 @@
 // Applies the server queue's printing preferences (printer_devmode.bin,
 // including the vendor-private dmDriverExtra area) to the freshly installed
 // client queue via SetPrinter level 8 (global defaults) and level 9
-// (per-user defaults).
+// (per-user defaults). When the payload was produced by a different driver
+// than the one installed on the client (CAPT server queue + inbox class
+// driver), it falls back to mapping the standard public DEVMODE fields
+// (paper size, orientation, copies, form name, ...) onto the client
+// driver's own defaults instead of applying the raw binary.
 //
 // This exists because the previous PowerShell Add-Type implementation hit
 // two crashes in the .NET marshaler: PRINTER_INFO_8W is a pointer-only
@@ -319,16 +323,119 @@ int main() {
         }
     }
 
-    // Reject payloads built for a different driver version: the installed
-    // driver reports the DEVMODE size it expects.
+    // The installed driver reports the DEVMODE size it expects. When it
+    // differs from the payload, the client is running a different driver
+    // (e.g. the inbox Microsoft PS Class Driver for a CAPT server queue) and
+    // a byte-exact apply is impossible — the vendor-private dmDriverExtra
+    // area only makes sense to its own driver. The standard public DEVMODEW
+    // fields (paper size, orientation, copies, ...) are driver-independent
+    // though: map those onto the client driver's own default DEVMODE, let
+    // the driver validate, then set as the queue defaults.
     int required = DocumentPropertiesW(NULL, hPrinter,
                                        const_cast<LPWSTR>(printerName),
                                        NULL, NULL, 0);
     if (required != static_cast<int>(bytes.size())) {
-        printf("size-mismatch required=%d payload=%d\n",
-               required, static_cast<int>(bytes.size()));
+        const DEVMODEW* src = reinterpret_cast<const DEVMODEW*>(bytes.data());
+        // Offsets of the standard public fields inside DEVMODEW (dmDeviceName
+        // is 32 WCHARs: dmFields sits at 72, the paper union at 76).
+        static const struct { DWORD flag; WORD offset; WORD size; } kMapFields[] = {
+            {DM_ORIENTATION,    76, 2},
+            {DM_PAPERSIZE,      78, 2},
+            {DM_PAPERLENGTH,    80, 2},
+            {DM_PAPERWIDTH,     82, 2},
+            {DM_SCALE,          84, 2},
+            {DM_COPIES,         86, 2},
+            {DM_DEFAULTSOURCE,  88, 2},
+            {DM_PRINTQUALITY,   90, 2},
+            {DM_COLOR,          92, 2},
+            {DM_DUPLEX,         94, 2},
+            {DM_YRESOLUTION,    96, 2},
+            {DM_TTOPTION,       98, 2},
+            {DM_COLLATE,       100, 2},
+        };
+        DEVMODEW* dst = static_cast<DEVMODEW*>(LocalAlloc(LPTR, required + 64));
+        if (!dst) {
+            ClosePrinter(hPrinter);
+            printf("alloc-failed\n");
+            return 8;
+        }
+        if (!DocumentPropertiesW(NULL, hPrinter, const_cast<LPWSTR>(printerName),
+                                 dst, NULL, DM_OUT_BUFFER)) {
+            printf("mapping-default-failed err=%lu\n", GetLastError());
+            LocalFree(dst);
+            ClosePrinter(hPrinter);
+            return 7;
+        }
+        // Copy a field only when the server payload carries it AND the local
+        // driver actually supports it (its default DEVMODE declares support
+        // via dmFields) — a driver that ignores duplex never gets duplex.
+        // The payload's dmSize bounds the valid public area: a minimal/old
+        // driver DEVMODE may end before the trailing union members, and the
+        // bytes beyond dmSize belong to the vendor's private area.
+        DWORD applied = 0;
+        for (const auto& field : kMapFields) {
+            if ((src->dmFields & field.flag) && (dst->dmFields & field.flag) &&
+                dmSize >= field.offset + field.size) {
+                memcpy(reinterpret_cast<BYTE*>(dst) + field.offset,
+                       reinterpret_cast<const BYTE*>(src) + field.offset,
+                       field.size);
+                applied |= field.flag;
+            }
+        }
+        if ((src->dmFields & DM_FORMNAME) && (dst->dmFields & DM_FORMNAME) &&
+            dmSize >= 166 && src->dmFormName[0] != 0) {
+            // Custom paper rides on the machine-global forms database, which
+            // the forms step above already synced — so the server's form
+            // name resolves on this machine regardless of driver.
+            memcpy(dst->dmFormName, src->dmFormName, sizeof(dst->dmFormName));
+            dst->dmFormName[31] = 0;
+            applied |= DM_FORMNAME;
+        }
+        if (applied == 0) {
+            printf("size-mismatch required=%d payload=%d no-mappable-fields\n",
+                   required, static_cast<int>(bytes.size()));
+            LocalFree(dst);
+            ClosePrinter(hPrinter);
+            return 7;
+        }
+        dst->dmFields |= applied;
+        // Let the client driver validate/normalise the merged values (it
+        // clamps paper IDs, resolves the form name to its local index, ...).
+        DEVMODEW* validated = static_cast<DEVMODEW*>(LocalAlloc(LPTR, required + 64));
+        DEVMODEW* useDm = dst;
+        if (validated) {
+            const LONG normalized = DocumentPropertiesW(
+                NULL, hPrinter, const_cast<LPWSTR>(printerName),
+                validated, dst, DM_IN_BUFFER | DM_OUT_BUFFER);
+            if (normalized >= 0) {
+                useDm = validated;
+            } else {
+                printf("mapping-validate-failed err=%lu (applying raw merge)\n",
+                       GetLastError());
+            }
+        }
+        BYTE* infoBuffer = static_cast<BYTE*>(LocalAlloc(LPTR, 256));
+        if (!infoBuffer) {
+            LocalFree(validated);
+            LocalFree(dst);
+            ClosePrinter(hPrinter);
+            printf("alloc-failed\n");
+            return 8;
+        }
+        *reinterpret_cast<DEVMODEW**>(infoBuffer) = useDm;
+        const BOOL okGlobal = SetPrinterW(hPrinter, 8, infoBuffer, 0);
+        const BOOL okPerUser = SetPrinterW(hPrinter, 9, infoBuffer, 0);
+        printf("mapped-devmode required=%d payload=%d fields=0x%lx global=%d perUser=%d\n",
+               required, static_cast<int>(bytes.size()),
+               applied, okGlobal ? 1 : 0, okPerUser ? 1 : 0);
+        if (!okGlobal || !okPerUser) {
+            printf("setprinter-failed err=%lu\n", GetLastError());
+        }
+        LocalFree(infoBuffer);
+        LocalFree(validated);
+        LocalFree(dst);
         ClosePrinter(hPrinter);
-        return 7;
+        return (okGlobal && okPerUser) ? 0 : 9;
     }
 
     // DEVMODE buffer: exact payload plus zeroed slack.

@@ -2,6 +2,9 @@
 
 #include "app_constants.h"
 #include "resource.h"
+#include "updater.h"
+
+#include <thread>
 
 namespace {
 
@@ -417,6 +420,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     AppendLog(localizer_.Get(L"log_no_printers_for_autostart"));
                 }
             }
+
+            // Silent update check at startup: the background thread only
+            // pops a dialog when a newer GitHub release exists.
+            ::PostMessageW(hwnd_, kMsgUpdateCheck, 0, 0);
             return 0;
         }
         case WM_SIZE: {
@@ -480,6 +487,9 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 case IdOpenWebButton:
                     OnOpenWeb();
                     break;
+                case IdOpenLogFolderButton:
+                    OnOpenLogFolder();
+                    break;
                 case IdAddStartupButton:
                     OnAddStartup();
                     break;
@@ -498,6 +508,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     if (HIWORD(wParam) == STN_CLICKED) {
                         OpenUrlInBrowser(L"https://github.com/dddd592/PrtEasyServer");
                     }
+                    break;
+                case IdCheckUpdateButton:
+                    AppendLog(localizer_.Get(L"update_checking_log"));
+                    StartUpdateCheck(true);
                     break;
                 case IdMinimizeToTrayCheck:
                     minimizeToTray_ = (::SendMessageW(minimizeToTrayCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -583,6 +597,19 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case kMsgHideToTray:
             HideToTray(false);
             return 0;
+        case kMsgUpdateCheck: {
+            // Startup auto-check: silent unless a newer release exists.
+            StartUpdateCheck(false);
+            return 0;
+        }
+        case kMsgUpdateFound: {
+            OnUpdateCheckResult(reinterpret_cast<UpdateCheckResult*>(wParam), lParam != 0);
+            return 0;
+        }
+        case kMsgUpdateDownloaded: {
+            OnUpdateDownloadResult(reinterpret_cast<UpdateDownloadResult*>(wParam));
+            return 0;
+        }
         case WM_CLOSE:
             if (!quitRequested_ && minimizeToTray_) {
                 HideToTray(true);
@@ -720,6 +747,8 @@ void MainWindow::CreateServerPageControls() {
                                              0, 0, 10, 10, serverPage_, reinterpret_cast<HMENU>(IdRemoveStartupButton), instance_, nullptr);
 
     logFrame_ = CreateGroupBox(serverPage_, L"");
+    openLogFolderButton_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                             0, 0, 10, 10, serverPage_, reinterpret_cast<HMENU>(IdOpenLogFolderButton), instance_, nullptr);
     logEdit_ = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
                                  0, 0, 10, 10, serverPage_, reinterpret_cast<HMENU>(IdLogEdit), instance_, nullptr);
 
@@ -730,7 +759,7 @@ void MainWindow::CreateServerPageControls() {
     for (HWND control : {configFrame_, configHintStatic_, printerLabel_, printerCombo_, portLabel_, portEdit_, addUpdateButton_, modifyButton_, removeButton_,
                          modeLabel_, modeCombo_, addrLabel_, addrCombo_, refreshPrintersButton_, saveButton_, printerList_, webPortLabel_, webPortEdit_, webPortHintStatic_,
                          serverControlFrame_, statusDetailsStatic_, startButton_, stopButton_, openWebButton_, startupFrame_,
-                         addStartupButton_, removeStartupButton_, logFrame_, logEdit_}) {
+                         addStartupButton_, removeStartupButton_, logFrame_, openLogFolderButton_, logEdit_}) {
         ApplyFont(control);
     }
 
@@ -779,10 +808,12 @@ void MainWindow::CreateSettingsPageControls() {
     // Plain text (not clickable): this fork URL is informational only.
     aboutLegacy2Link_ = CreateLabel(settingsPage_, L"");
     aboutSummaryStatic_ = CreateLabel(settingsPage_, L"", SS_LEFT);
+    checkUpdateButton_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                           0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdCheckUpdateButton), instance_, nullptr);
 
     for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, enableLpdCheck_, lpdPortLabel_, lpdPortEdit_, enableMdnsCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_, logLevelLabel_, logLevelCombo_,
                          aboutFrame_, aboutTitleStatic_, aboutVersionStatic_, aboutGithubLabelStatic_,
-                         aboutGithubLink_, aboutLegacyHeaderStatic_, aboutLegacyUrlStatic_, aboutLegacy2Link_, aboutSummaryStatic_}) {
+                         aboutGithubLink_, aboutLegacyHeaderStatic_, aboutLegacyUrlStatic_, aboutLegacy2Link_, aboutSummaryStatic_, checkUpdateButton_}) {
         ApplyFont(control);
     }
     if (linkFont_ != nullptr) {
@@ -866,6 +897,7 @@ void MainWindow::LayoutServerPage(int width, int height) {
     const int logTop = topHeight + gap;
     const int logHeight = height - logTop;
     ::MoveWindow(logFrame_, 0, logTop, width, logHeight, TRUE);
+    ::MoveWindow(openLogFolderButton_, width - margin - 150, logTop + 4, 150, 24, TRUE);
     ::MoveWindow(logEdit_, margin, logTop + 28, width - margin * 2, logHeight - 40, TRUE);
 }
 
@@ -891,7 +923,11 @@ void MainWindow::LayoutSettingsPage(int width, int height) {
     const int aboutLeft = margin + 6;
     const int aboutWidth = width - aboutLeft - margin;
     ::MoveWindow(aboutTitleStatic_, aboutLeft, aboutTop + 30, aboutWidth, 22, TRUE);
-    ::MoveWindow(aboutVersionStatic_, aboutLeft, aboutTop + 54, aboutWidth, 20, TRUE);
+    // Version text on the left, "Check for updates" button on the same row.
+    const int updateButtonWidth = 150;
+    ::MoveWindow(aboutVersionStatic_, aboutLeft, aboutTop + 54, aboutWidth - updateButtonWidth - 10, 20, TRUE);
+    ::MoveWindow(checkUpdateButton_, aboutLeft + aboutWidth - updateButtonWidth, aboutTop + 50,
+                 updateButtonWidth, 28, TRUE);
     ::MoveWindow(aboutGithubLabelStatic_, aboutLeft, aboutTop + 80, 56, 20, TRUE);
     ::MoveWindow(aboutGithubLink_, aboutLeft + 58, aboutTop + 78, aboutWidth - 60, 24, TRUE);
     ::MoveWindow(aboutLegacyHeaderStatic_, aboutLeft, aboutTop + 112, aboutWidth, 20, TRUE);
@@ -939,6 +975,7 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(addStartupButton_, localizer_.Get(L"button_add_startup").c_str());
     ::SetWindowTextW(removeStartupButton_, localizer_.Get(L"button_remove_startup").c_str());
     ::SetWindowTextW(logFrame_, localizer_.Get(L"frame_server_logs").c_str());
+    ::SetWindowTextW(openLogFolderButton_, localizer_.Get(L"button_open_log_folder").c_str());
     SetListViewColumnText(printerList_, 0, localizer_.Get(L"column_printer"));
     SetListViewColumnText(printerList_, 1, localizer_.Get(L"column_port"));
     const bool zhCn = localizer_.GetCurrentLanguage() == L"zh-cn";
@@ -970,7 +1007,8 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(aboutTitleStatic_, chineseUi
         ? (traditionalChinese ? L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668" : L"PrtEasyServer - Windows 网络打印服务器")
         : L"PrtEasyServer - Windows Network Print Server");
-    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4" : L"版本 2.4") : L"Version 2.4");
+    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4.1" : L"版本 2.4.1") : L"Version 2.4.1");
+    ::SetWindowTextW(checkUpdateButton_, localizer_.Get(L"button_check_update").c_str());
     ::SetWindowTextW(aboutGithubLabelStatic_, L"GitHub:");
     ::SetWindowTextW(aboutGithubLink_, L"https://github.com/dddd592/PrtEasyServer");
     ::SetWindowTextW(aboutLegacyHeaderStatic_, chineseUi ? (traditionalChinese ? L"\u57fa\u65bc PrinterOne \u548c Windows-PrtEasyServer \u4fee\u6539\uff1a" : L"基于 PrinterOne 和 Windows-PrtEasyServer 修改：") : L"Based on PrinterOne and Windows-PrtEasyServer:");
@@ -1494,6 +1532,16 @@ void MainWindow::OnOpenWeb() {
     OpenUrlInBrowser(server_.GetWebUrl());
 }
 
+void MainWindow::OnOpenLogFolder() {
+    const std::wstring dir = server_.GetLogDirectory();
+    const HINSTANCE result = ::ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32) {
+        AppendLog(localizer_.Get(L"log_open_folder_failed"));
+        ::MessageBoxW(hwnd_, localizer_.Get(L"log_open_folder_failed").c_str(),
+                      localizer_.Get(L"app_title").c_str(), MB_ICONWARNING | MB_OK);
+    }
+}
+
 void MainWindow::OnAddStartup() {
     std::wstring message;
     if (server_.AddToStartup(&message)) {
@@ -1682,4 +1730,102 @@ void MainWindow::ShowTrayMenu() {
 void MainWindow::QuitApplication() {
     quitRequested_ = true;
     ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// GitHub-Releases auto-update
+// ---------------------------------------------------------------------------
+
+void MainWindow::StartUpdateCheck(bool showNoUpdatePopup) {
+    HWND hwnd = hwnd_;
+    std::thread([hwnd, showNoUpdatePopup]() {
+        auto* result = new UpdateCheckResult();
+        result->ok = CheckForUpdate(&result->info, &result->errorText);
+        ::PostMessageW(hwnd, kMsgUpdateFound,
+                       reinterpret_cast<WPARAM>(result),
+                       showNoUpdatePopup ? 1 : 0);
+    }).detach();
+}
+
+void MainWindow::OnUpdateCheckResult(UpdateCheckResult* result, bool showNoUpdatePopup) {
+    if (result == nullptr) return;
+    if (!result->ok) {
+        const std::wstring message = FormatString(localizer_.Get(L"update_check_failed").c_str(),
+                                                  result->errorText.c_str());
+        AppendLog(message);
+        if (showNoUpdatePopup) {
+            ::MessageBoxW(hwnd_, message.c_str(), localizer_.Get(L"app_title").c_str(),
+                          MB_ICONWARNING | MB_OK);
+        }
+        delete result;
+        return;
+    }
+
+    if (!result->info.updateAvailable) {
+        const std::wstring message = FormatString(localizer_.Get(L"update_none_log").c_str(),
+                                                  result->info.latestVersion.c_str());
+        AppendLog(message);
+        if (showNoUpdatePopup) {
+            ::MessageBoxW(hwnd_, message.c_str(), localizer_.Get(L"app_title").c_str(),
+                          MB_ICONINFORMATION | MB_OK);
+        }
+        delete result;
+        return;
+    }
+
+    AppendLog(FormatString(localizer_.Get(L"update_found_log").c_str(),
+                           result->info.latestVersion.c_str()));
+    const std::wstring prompt = FormatString(
+        localizer_.Get(L"update_available_prompt").c_str(),
+        result->info.latestVersion.c_str(), result->info.currentVersion.c_str());
+    const int choice = ::MessageBoxW(hwnd_, prompt.c_str(),
+                                     localizer_.Get(L"app_title").c_str(),
+                                     MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON1);
+    if (choice != IDYES) {
+        delete result;
+        return;
+    }
+
+    // Download in the background; the UI stays responsive meanwhile.
+    const std::wstring downloadUrl = result->info.downloadUrl;
+    const std::wstring destPath = GetModuleDirectory() + L"\\PrtEasyServer-Custom.new.exe";
+    AppendLog(FormatString(localizer_.Get(L"update_downloading").c_str(),
+                           result->info.latestVersion.c_str()));
+    delete result;
+    result = nullptr;
+    HWND hwnd = hwnd_;
+    std::thread([hwnd, downloadUrl, destPath]() {
+        auto* result = new UpdateDownloadResult();
+        result->filePath = destPath;
+        result->ok = DownloadUpdate(downloadUrl, destPath, &result->errorText);
+        ::PostMessageW(hwnd, kMsgUpdateDownloaded, reinterpret_cast<WPARAM>(result), 0);
+    }).detach();
+}
+
+void MainWindow::OnUpdateDownloadResult(UpdateDownloadResult* result) {
+    if (result == nullptr) return;
+    if (!result->ok) {
+        const std::wstring message = FormatString(localizer_.Get(L"update_download_failed").c_str(),
+                                                  result->errorText.c_str());
+        AppendLog(message);
+        ::MessageBoxW(hwnd_, message.c_str(), localizer_.Get(L"app_title").c_str(),
+                      MB_ICONERROR | MB_OK);
+        delete result;
+        return;
+    }
+
+    std::wstring applyError;
+    if (!ScheduleUpdateReplacement(result->filePath, &applyError)) {
+        const std::wstring message = FormatString(localizer_.Get(L"update_apply_failed").c_str(),
+                                                  applyError.c_str());
+        AppendLog(message);
+        ::MessageBoxW(hwnd_, message.c_str(), localizer_.Get(L"app_title").c_str(),
+                      MB_ICONERROR | MB_OK);
+        delete result;
+        return;
+    }
+
+    AppendLog(localizer_.Get(L"update_restarting"));
+    delete result;
+    QuitApplication();
 }
