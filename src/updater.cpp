@@ -158,20 +158,55 @@ bool HttpsGet(const wchar_t* host, const std::wstring& path, const wchar_t* acce
             ? (status >= 301 && status <= 307)
             : (status == 200);
         if (statusOk) {
-            ok = true;
             if (!noRedirect) {
+                // Declared body size (when the server sends one) is used to
+                // detect truncated downloads: a network drop mid-transfer
+                // otherwise yields a half-written EXE that still "succeeds".
+                unsigned long long contentLength = 0;
+                wchar_t lengthBuf[64] = {};
+                DWORD lengthSize = sizeof(lengthBuf);
+                if (::WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH,
+                                          WINHTTP_HEADER_NAME_BY_INDEX, lengthBuf,
+                                          &lengthSize, WINHTTP_NO_HEADER_INDEX)) {
+                    contentLength = ::wcstoull(lengthBuf, nullptr, 10);
+                }
+                bool truncated = false;
                 for (;;) {
                     DWORD available = 0;
                     if (!::WinHttpQueryDataAvailable(request, &available) || available == 0) break;
+                    // Guard against endless streams: cap transfers at 256 MB.
+                    if (out->size() > (256ULL << 20)) { truncated = true; break; }
                     const std::size_t before = out->size();
                     out->resize(before + available);
                     DWORD read = 0;
                     if (!::WinHttpReadData(request, out->data() + before, available, &read) || read == 0) {
                         out->resize(before);
+                        truncated = true;
                         break;
                     }
                     out->resize(before + read);
                 }
+                if (contentLength != 0 && out->size() != contentLength) {
+                    truncated = true;
+                }
+                if (truncated) {
+                    ok = false;
+                    if (errorText) {
+                        if (contentLength != 0) {
+                            *errorText = FormatString(
+                                L"Download incomplete: got %u of %llu bytes.",
+                                static_cast<unsigned>(out->size()), contentLength);
+                        } else {
+                            *errorText = FormatString(
+                                L"Download incomplete: got %u bytes, connection ended early.",
+                                static_cast<unsigned>(out->size()));
+                        }
+                    }
+                } else {
+                    ok = true;
+                }
+            } else {
+                ok = true;
             }
         } else if (errorText) {
             *errorText = FormatString(L"HTTP status %lu.", status);
@@ -260,24 +295,45 @@ bool DownloadUpdate(const std::wstring& url, const std::wstring& destPath, std::
         if (errorText) *errorText = L"Unsupported download URL.";
         return false;
     }
-    std::vector<unsigned char> bytes;
-    if (!HttpsGet(host.c_str(), path, L"application/octet-stream", &bytes, nullptr, errorText)) {
-        return false;
+
+    // The payload is a Windows PE executable. Validate the shape before it is
+    // allowed anywhere near the replacement helper: at least 1 MB, starting
+    // with the "MZ" signature. A truncated or HTML error-page response fails
+    // these checks instead of bricking the installation.
+    const unsigned long long kMinExeBytes = 1ULL << 20;
+
+    std::wstring lastError;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        std::vector<unsigned char> bytes;
+        lastError.clear();
+        if (!HttpsGet(host.c_str(), path, L"application/octet-stream", &bytes, nullptr, &lastError)) {
+            // 404/403 and other definite failures: no point retrying.
+            if (lastError.find(L"HTTP status") == 0) break;
+        } else if (bytes.size() < kMinExeBytes || bytes[0] != 'M' || bytes[1] != 'Z') {
+            lastError = FormatString(L"Downloaded payload is not a valid EXE (%u bytes).",
+                                     static_cast<unsigned>(bytes.size()));
+        } else {
+            HANDLE file = ::CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                lastError = FormatString(L"Cannot write %s (0x%08X).", destPath.c_str(), ::GetLastError());
+                break;
+            }
+            DWORD written = 0;
+            const BOOL wrote = ::WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+            ::CloseHandle(file);
+            if (!wrote || written != bytes.size()) {
+                lastError = FormatString(L"Write failed for %s.", destPath.c_str());
+                break;
+            }
+            return true;
+        }
+        // Never leave a partial file where the helper could pick it up.
+        ::DeleteFileW(destPath.c_str());
+        if (attempt < 3) ::Sleep(2000 * attempt);
     }
-    HANDLE file = ::CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        if (errorText) *errorText = FormatString(L"Cannot write %s (0x%08X).", destPath.c_str(), ::GetLastError());
-        return false;
-    }
-    DWORD written = 0;
-    const BOOL wrote = ::WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
-    ::CloseHandle(file);
-    if (!wrote || written != bytes.size()) {
-        if (errorText) *errorText = FormatString(L"Write failed for %s.", destPath.c_str());
-        return false;
-    }
-    return true;
+    if (errorText) *errorText = lastError.empty() ? L"Download failed." : lastError;
+    return false;
 }
 
 bool ScheduleUpdateReplacement(const std::wstring& newExePath, std::wstring* errorText) {
