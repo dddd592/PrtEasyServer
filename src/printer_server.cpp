@@ -2556,6 +2556,54 @@ void PrinterServer::HandleHttpClientInner(SOCKET clientSocket) {
         return;
     }
 
+    // Scan results ("press the scan button on the printer, fetch here"): the
+    // listing page and the individual file downloads.
+    if (path == "/scan-results" || path == "/scan-results/") {
+        const std::string body = RenderScanResultsPage();
+        SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
+        return;
+    }
+
+    if (path.rfind("/scan-results/", 0) == 0 && path.size() > 14) {
+        const std::string fileName = path.substr(14);
+        const bool safeName = !fileName.empty() &&
+                              fileName.find("..") == std::string::npos &&
+                              fileName.find('/') == std::string::npos &&
+                              fileName.find('\\') == std::string::npos &&
+                              fileName.find('%') == std::string::npos;
+        const std::string lower = [&]() {
+            std::string copy = fileName;
+            for (char& c : copy) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+            return copy;
+        }();
+        const char* contentType = nullptr;
+        if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".jpg") == 0) {
+            contentType = "image/jpeg";
+        } else if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".pdf") == 0) {
+            contentType = "application/pdf";
+        }
+        if (!safeName || contentType == nullptr) {
+            SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", "Unknown scan result.");
+            return;
+        }
+        const std::wstring filePath = GetScanResultsDirectory() + L"\\" + std::wstring(fileName.begin(), fileName.end());
+        HANDLE file = ::CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", "Scan result no longer exists (older files are purged after 7 days).");
+            return;
+        }
+        const DWORD size = ::GetFileSize(file, nullptr);
+        std::string body(size, '\0');
+        DWORD read = 0;
+        ::ReadFile(file, &body[0], size, &read, nullptr);
+        ::CloseHandle(file);
+        body.resize(read);
+        SendHttpResponse(clientSocket, 200, "OK", contentType, body,
+                         {{"Content-Disposition", "inline; filename=\"" + fileName + "\""}});
+        return;
+    }
+
     // Batch endpoints: /download/batch/<ids>.bat and /driver/batch/<ids>.zip
     // where <ids> is a comma-separated list of printer indices, e.g. "0,2,4".
     // Must be matched BEFORE the plain /download/ and /driver/ prefixes:
@@ -5211,6 +5259,8 @@ std::string PrinterServer::RenderWebPage() const {
     html << "</div>";
     html << "<div style=\"margin-top:16px;\"><a class=\"button-link\" style=\"display:inline-flex;\" href=\"/scan\">"
          << HtmlEscape(WideToUtf8(localizer.Get(L"web_scan_link"))) << "</a></div>";
+    html << "<div style=\"margin-top:10px;\"><a class=\"button-link secondary\" style=\"display:inline-flex;\" href=\"/scan-results\">"
+         << HtmlEscape(WideToUtf8(localizer.Get(L"web_scan_results_link"))) << "</a></div>";
     html << "</section>";
     if (!entries.empty()) {
         // Batch download bar: tick printers (or select all), grab one BAT and
@@ -5382,7 +5432,9 @@ std::string PrinterServer::RenderScanPage() const {
         html << "<div class=\"note\">" << downloadHint << "</div>";
     }
     html << "<div class=\"note\">" << tokenNote << "</div>";
-    html << "<div class=\"back\"><a href=\"/\">← " << backLink << "</a></div>";
+    html << "<div class=\"back\"><a href=\"/scan-results\">"
+         << T("Scan results (button captures)", L"扫描记录（按键扫描结果）")
+         << "</a> &nbsp;·&nbsp; <a href=\"/\">← " << backLink << "</a></div>";
     html << "</section>";
 
     if (hasScanners) {
@@ -5414,6 +5466,96 @@ std::string PrinterServer::RenderScanPage() const {
     }
 
     html << "</main></body></html>";
+    return html.str();
+}
+
+// /scan-results: lists the captures produced by the scanner's hardware scan
+// button (and anything else in the ScanResults directory), newest first. The
+// page auto-refreshes so a freshly pressed scan button shows up without a
+// manual reload.
+std::string PrinterServer::RenderScanResultsPage() const {
+    const AppConfig config = GetConfigCopy();
+    LocalizationManager localizer;
+    localizer.Initialize(config.language);
+    const bool traditionalChinese = (localizer.GetCurrentLanguage() == L"tw");
+    const bool simplifiedChinese = (localizer.GetCurrentLanguage() == L"zh-cn");
+    const std::string htmlLang = traditionalChinese ? "zh-Hant" : (simplifiedChinese ? "zh-Hans" : "en");
+
+    const auto T = [&](const char* en, const wchar_t* zh) -> std::string {
+        if (simplifiedChinese || traditionalChinese) return WideToUtf8(zh);
+        return en;
+    };
+    const std::string title = T("Scan results", L"扫描记录");
+    const std::string intro = T(
+        "Put the paper on the scanner, press its physical scan button, then "
+        "download the result here from any computer. Files are kept for 7 days.",
+        L"把纸放到扫描仪上，按下扫描仪上的扫描按键，然后回到自己的电脑在这里下载。文件保留 7 天。");
+    const std::string emptyText = T(
+        "No scans yet. Press the scan button on the scanner after loading a page.",
+        L"还没有扫描记录。放好纸张后按扫描仪上的扫描按键即可。");
+    const std::string timeLabel = T("Time", L"时间");
+    const std::string sizeLabel = T("Size", L"大小");
+    const std::string backLabel = T("Back to printers", L"返回打印机列表");
+    const std::string scanLabel = T("Go to scan page", L"前往扫描页");
+
+    const std::vector<ScanResultFile> files = ListScanResults();
+
+    std::ostringstream html;
+    html << "<!DOCTYPE html><html lang=\"" << htmlLang << "\"><head><meta charset=\"utf-8\">"
+         << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+         << "<meta http-equiv=\"refresh\" content=\"10\">"
+         << "<title>" << title << "</title><style>"
+            "body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#173127;background:linear-gradient(150deg,#eff7ea,#f7fbff);}"
+            ".page{max-width:760px;margin:0 auto;padding:16px 0 28px;}"
+            ".hero,.card{background:rgba(255,255,255,.94);border:1px solid #d7e1d4;border-radius:24px;box-shadow:0 16px 40px rgba(21,54,39,.12);}"
+            ".hero{padding:28px 30px 26px;margin-bottom:22px;}"
+            ".hero h1{margin:16px 0 12px;font-size:42px;line-height:1.1;}"
+            ".hero p{margin:0;color:#527060;line-height:1.8;font-size:16px;}"
+            ".card{padding:22px 24px;}"
+            "table{width:100%;border-collapse:collapse;font-size:15px;}"
+            "th,td{padding:9px 10px;text-align:left;border-bottom:1px solid rgba(21,54,39,.12);}"
+            "th{font-weight:700;color:#14533d;}"
+            "a{color:#0f6c8b;word-break:break-all;}"
+            ".empty{margin-top:14px;font-size:15px;color:#527060;line-height:1.8;}"
+            ".links{margin-top:18px;display:flex;gap:12px;flex-wrap:wrap;}"
+            ".button-link{display:inline-flex;text-decoration:none;font-weight:700;padding:12px 16px;border-radius:14px;background:#267848;color:#fff;}"
+            ".button-link.secondary{background:#e6efe7;color:#14533d;border:1px solid #cfe0d2;}"
+            "</style></head><body><main class=\"page\">"
+         << "<section class=\"hero\"><h1>" << HtmlEscape(title) << "</h1><p>"
+         << HtmlEscape(intro) << "</p></section>"
+         << "<section class=\"card\">";
+
+    if (files.empty()) {
+        html << "<p class=\"empty\">" << HtmlEscape(emptyText) << "</p>";
+    } else {
+        html << "<table><tr><th>" << HtmlEscape(timeLabel) << "</th><th>"
+             << HtmlEscape(sizeLabel) << "</th><th></th></tr>";
+        for (const ScanResultFile& f : files) {
+            SYSTEMTIME st{};
+            ::FileTimeToSystemTime(&f.written, &st);
+            SYSTEMTIME local{};
+            ::SystemTimeToTzSpecificLocalTime(nullptr, &st, &local);
+            char stamp[32];
+            std::snprintf(stamp, sizeof(stamp), "%04u-%02u-%02u %02u:%02u:%02u",
+                          local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond);
+            char sizeBuf[32];
+            if (f.size >= 1024 * 1024) {
+                std::snprintf(sizeBuf, sizeof(sizeBuf), "%.1f MB", static_cast<double>(f.size) / (1024.0 * 1024.0));
+            } else {
+                std::snprintf(sizeBuf, sizeof(sizeBuf), "%.0f KB", static_cast<double>(f.size) / 1024.0);
+            }
+            const std::string url = "/scan-results/" + WideToUtf8(f.name);
+            html << "<tr><td>" << stamp << "</td><td>" << sizeBuf
+                 << "</td><td><a href=\"" << HtmlEscape(url) << "\">" << HtmlEscape(WideToUtf8(f.name)) << "</a></td></tr>";
+        }
+        html << "</table>";
+    }
+
+    html << "<div class=\"links\">"
+         << "<a class=\"button-link secondary\" href=\"/\">" << HtmlEscape(backLabel) << "</a>"
+         << "<a class=\"button-link secondary\" href=\"/scan\">" << HtmlEscape(scanLabel) << "</a>"
+         << "</div>"
+         << "</section></main></body></html>";
     return html.str();
 }
 

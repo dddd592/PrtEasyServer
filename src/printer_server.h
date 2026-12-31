@@ -126,6 +126,7 @@ private:
                                  std::wstring* errorText);
     std::string RenderWebPage() const;
     std::string RenderScanPage() const;
+    std::string RenderScanResultsPage() const;
 
     void RawAcceptLoop(ListenerContext* listener);
     // SEH-guarded entries. Access violations are structured exceptions that

@@ -3,9 +3,11 @@
 #include <wia.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <cwchar>
+#include <cwctype>
 
 #pragma comment(lib, "Ole32.lib")
 #pragma comment(lib, "Oleaut32.lib")
@@ -706,4 +708,229 @@ std::vector<unsigned char> BuildPdfFromJpegs(const std::vector<std::vector<unsig
 
     pdf.assign(out.begin(), out.end());
     return pdf;
+}
+
+// ---------------------------------------------------------------------------
+// Hardware scan-button bridge
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Append-only diagnostic log for scan-button captures, kept next to the
+// results so it travels with the same folder the web page reads.
+void AppendScanButtonLog(const std::wstring& line) {
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, (GetScanResultsDirectory() + L"\\scan_button.log").c_str(), L"a, ccs=UTF-8") != 0 || file == nullptr) {
+        return;
+    }
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    wchar_t stamp[64] = {};
+    std::swprintf(stamp, 64, L"[%04u-%02u-%02u %02u:%02u:%02u] ",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::fwprintf(file, L"%s%s\n", stamp, line.c_str());
+    ::fclose(file);
+}
+
+// Deletes scan results older than 7 days whenever a new capture lands.
+void PurgeOldScanResults() {
+    WIN32_FIND_DATAW data{};
+    HANDLE find = ::FindFirstFileW((GetScanResultsDirectory() + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return;
+    ULARGE_INTEGER cutoff;
+    {
+        FILETIME now = {};
+        ::GetSystemTimeAsFileTime(&now);
+        cutoff.LowPart = now.dwLowDateTime;
+        cutoff.HighPart = now.dwHighDateTime;
+        // 7 days in 100-ns intervals.
+        cutoff.QuadPart -= 7ULL * 24ULL * 60ULL * 60ULL * 10000000ULL;
+    }
+    do {
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        ULARGE_INTEGER written;
+        written.LowPart = data.ftLastWriteTime.dwLowDateTime;
+        written.HighPart = data.ftLastWriteTime.dwHighDateTime;
+        if (written.QuadPart < cutoff.QuadPart) {
+            ::DeleteFileW((GetScanResultsDirectory() + L"\\" + data.cFileName).c_str());
+        }
+    } while (::FindNextFileW(find, &data));
+    ::FindClose(find);
+}
+
+}  // namespace
+
+std::wstring GetScanResultsDirectory() {
+    wchar_t path[32768] = {};
+    const DWORD len = ::GetModuleFileNameW(nullptr, path, 32768);
+    std::wstring dir;
+    if (len > 0 && len < 32768) {
+        dir = path;
+        const std::size_t slash = dir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) dir.resize(slash);
+        dir += L"\\ScanResults";
+    }
+    ::CreateDirectoryW(dir.c_str(), nullptr);  // no-op when it exists
+    return dir;
+}
+
+bool RegisterScanButtonEvents(std::wstring* logText) {
+    ComGuard com;
+    if (!com.ok()) {
+        if (logText) *logText = L"COM initialisation failed.";
+        return false;
+    }
+    ComPtr<IWiaDevMgr> devMgr;
+    HRESULT hr = ::CoCreateInstance(CLSID_WiaDevMgr, nullptr, CLSCTX_LOCAL_SERVER,
+                                    IID_IWiaDevMgr, reinterpret_cast<void**>(&devMgr));
+    if (FAILED(hr) || !devMgr) {
+        if (logText) *logText = FormatString(L"WIA unavailable (0x%08X).", hr);
+        return false;
+    }
+
+    // Callback command line: this EXE with the headless scan flag. WIA
+    // appends the triggered device ID as the final argument.
+    wchar_t exePath[32768] = {};
+    const DWORD len = ::GetModuleFileNameW(nullptr, exePath, 32768);
+    if (len == 0 || len >= 32768) {
+        if (logText) *logText = L"Cannot determine the EXE path.";
+        return false;
+    }
+    const std::wstring command = L"\"" + std::wstring(exePath) + L"\" --scan-button";
+    BSTR bstrCommand = ::SysAllocString(command.c_str());
+
+    // Hardware scan buttons report as one of the generic scan events; more
+    // than one exists (different buttons / vendor quirks), register them all.
+    const GUID eventGuids[] = {
+        WIA_EVENT_SCAN_IMAGE,
+        WIA_EVENT_SCAN_IMAGE2,
+        WIA_EVENT_SCAN_IMAGE3,
+        WIA_EVENT_SCAN_IMAGE4,
+    };
+
+    const std::vector<ScannerDevice> devices = EnumerateScanners(nullptr);
+    int registered = 0;
+    std::wstring failures;
+    for (const ScannerDevice& device : devices) {
+        BSTR bstrId = ::SysAllocString(device.id.c_str());
+        bool deviceOk = true;
+        for (const GUID& guid : eventGuids) {
+            // Unregister first so a driver swap or moved device never leaves a
+            // stale callback behind, then register fresh.
+            devMgr->RegisterEventCallbackProgram(WIA_UNREGISTER_EVENT_CALLBACK, bstrId,
+                                                 const_cast<GUID*>(&guid), nullptr, nullptr,
+                                                 nullptr, nullptr);
+            hr = devMgr->RegisterEventCallbackProgram(WIA_REGISTER_EVENT_CALLBACK, bstrId,
+                                                      const_cast<GUID*>(&guid), nullptr,
+                                                      bstrCommand, nullptr, nullptr);
+            if (FAILED(hr)) deviceOk = false;
+        }
+        ::SysFreeString(bstrId);
+        if (deviceOk) {
+            ++registered;
+        } else {
+            if (!failures.empty()) failures += L"; ";
+            failures += device.name;
+        }
+    }
+    if (bstrCommand != nullptr) ::SysFreeString(bstrCommand);
+
+    if (logText) {
+        std::wstring names;
+        for (const ScannerDevice& device : devices) {
+            if (!names.empty()) names += L", ";
+            names += device.name;
+        }
+        *logText = FormatString(L"%d scanner(s) [%s]%s", registered,
+                                names.empty() ? L"-" : names.c_str(),
+                                failures.empty() ? std::wstring() : L", failed: " + failures);
+    }
+    return registered > 0;
+}
+
+std::wstring RunScanButtonCapture(const std::wstring& deviceId, std::wstring* errorText) {
+    // Pick the requested device, or the first scanner when the event handler
+    // did not get one appended.
+    std::wstring id = deviceId;
+    if (id.empty()) {
+        const std::vector<ScannerDevice> devices = EnumerateScanners(errorText);
+        if (devices.empty()) {
+            if (errorText && errorText->empty()) *errorText = L"No scanner found.";
+            return std::wstring();
+        }
+        id = devices.front().id;
+    }
+
+    ScanOptions options;
+    options.deviceId = id;
+    options.dpi = 300;
+    options.colorMode = 0;
+    options.duplex = false;  // flatbed single page; ADF multi-page is a known gap
+
+    std::vector<ScannedPage> pages;
+    if (!PerformScan(options, &pages, errorText) || pages.empty()) {
+        AppendScanButtonLog(L"scan FAILED: " + (errorText && !errorText->empty() ? *errorText : std::wstring(L"(no detail)")));
+        return std::wstring();
+    }
+
+    // scan_YYYYMMDD_HHMMSS_mmm.jpg
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    wchar_t name[64] = {};
+    std::swprintf(name, 64, L"scan_%04u%02u%02u_%02u%02u%02u_%03u.jpg",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    const std::wstring path = GetScanResultsDirectory() + L"\\" + name;
+    HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (errorText) *errorText = FormatString(L"Cannot write %s (0x%08X).", path.c_str(), ::GetLastError());
+        AppendScanButtonLog(L"scan FAILED: " + *errorText);
+        return std::wstring();
+    }
+    DWORD written = 0;
+    const BOOL ok = ::WriteFile(file, pages.front().jpeg.data(),
+                                static_cast<DWORD>(pages.front().jpeg.size()), &written, nullptr);
+    ::CloseHandle(file);
+    if (!ok) {
+        if (errorText) *errorText = FormatString(L"Write failed for %s.", path.c_str());
+        AppendScanButtonLog(L"scan FAILED: " + *errorText);
+        return std::wstring();
+    }
+
+    PurgeOldScanResults();
+    AppendScanButtonLog(FormatString(L"scan OK: %s (%u bytes)", path.c_str(),
+                                     static_cast<unsigned>(pages.front().jpeg.size())));
+    return path;
+}
+
+std::vector<ScanResultFile> ListScanResults() {
+    std::vector<ScanResultFile> results;
+    WIN32_FIND_DATAW data{};
+    HANDLE find = ::FindFirstFileW((GetScanResultsDirectory() + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return results;
+    do {
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        const std::wstring name = data.cFileName;
+        const std::wstring lower = [&]() {
+            std::wstring copy = name;
+            for (wchar_t& c : copy) c = static_cast<wchar_t>(::towlower(c));
+            return copy;
+        }();
+        if (lower.size() > 4 && (lower.compare(lower.size() - 4, 4, L".jpg") == 0 ||
+                                 lower.compare(lower.size() - 4, 4, L".pdf") == 0) &&
+            lower.compare(lower.size() - 5, 5, L".jpeg") != 0) {
+            ScanResultFile entry;
+            entry.name = name;
+            entry.size = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            entry.written = data.ftLastWriteTime;
+            results.push_back(entry);
+        }
+    } while (::FindNextFileW(find, &data));
+    ::FindClose(find);
+    std::sort(results.begin(), results.end(), [](const ScanResultFile& a, const ScanResultFile& b) {
+        const ULARGE_INTEGER ta{{a.written.dwLowDateTime, a.written.dwHighDateTime}};
+        const ULARGE_INTEGER tb{{b.written.dwLowDateTime, b.written.dwHighDateTime}};
+        return ta.QuadPart > tb.QuadPart;
+    });
+    return results;
 }

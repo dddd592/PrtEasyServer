@@ -43,3 +43,36 @@ bool PerformScan(const ScanOptions& options, std::vector<ScannedPage>* pages, st
 // Wraps one or more JPEG pages into a single multi-page PDF (each page is a
 // lossless-embedded JPEG image, so no re-encoding or quality loss).
 std::vector<unsigned char> BuildPdfFromJpegs(const std::vector<std::vector<unsigned char>>& jpegPages);
+
+// ---------------------------------------------------------------------------
+// Hardware scan-button bridge ("press the button on the printer, fetch the
+// result from the web"): the WIA device events WIA_EVENT_SCAN_IMAGE1..4 are
+// registered as program callbacks pointing back at this EXE with
+// "--scan-button". When someone presses the physical scan button, Windows
+// launches the EXE headlessly, the scan runs and lands in the ScanResults
+// directory next to the server EXE; the /scan-results web page lists them.
+// ---------------------------------------------------------------------------
+
+// Directory where scan-button captures are stored (next to the EXE; created
+// on demand).
+std::wstring GetScanResultsDirectory();
+
+// Registers (or re-registers) the scan-button program callbacks for every
+// local WIA scanner. Safe to call repeatedly - each call replaces the
+// previous registration. logText receives a human-readable summary.
+bool RegisterScanButtonEvents(std::wstring* logText);
+
+// Headless scan used by the "--scan-button" launch: scans deviceId (or the
+// first scanner when empty) and writes scan_<timestamp>.jpg into the
+// ScanResults directory. Returns the saved path, empty on failure.
+std::wstring RunScanButtonCapture(const std::wstring& deviceId, std::wstring* errorText);
+
+// One file in the ScanResults directory, newest first from ListScanResults.
+struct ScanResultFile {
+    std::wstring name;
+    unsigned long long size = 0;       // bytes
+    FILETIME written = {};             // last write time (UTC)
+};
+
+// Lists the scan result files, newest first.
+std::vector<ScanResultFile> ListScanResults();

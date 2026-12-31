@@ -429,6 +429,21 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             } else {
                 AppendLog(localizer_.Get(L"log_update_check_disabled"));
             }
+
+            // Register the hardware scan-button event callbacks (WIA) in the
+            // background: pressing the scanner's physical scan button then
+            // lands a capture in the ScanResults directory, fetchable from
+            // the /scan-results web page on any computer. The result comes
+            // back as kMsgScanButtonRegistered for localized logging.
+            {
+                HWND hwnd = hwnd_;
+                std::thread([hwnd]() {
+                    auto* result = new ScanButtonRegResult();
+                    result->ok = RegisterScanButtonEvents(&result->detail);
+                    ::PostMessageW(hwnd, kMsgScanButtonRegistered,
+                                   reinterpret_cast<WPARAM>(result), 0);
+                }).detach();
+            }
             return 0;
         }
         case WM_SIZE: {
@@ -587,6 +602,17 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
             if (text) {
                 AppendLog(*text);
+            }
+            return 0;
+        }
+        case kMsgScanButtonRegistered: {
+            std::unique_ptr<ScanButtonRegResult> result(
+                reinterpret_cast<ScanButtonRegResult*>(wParam));
+            if (result) {
+                AppendLog(FormatString(
+                    localizer_.Get(result->ok ? L"log_scan_button_registered"
+                                              : L"log_scan_button_register_failed").c_str(),
+                    result->detail.c_str()));
             }
             return 0;
         }
@@ -1016,7 +1042,7 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(aboutTitleStatic_, chineseUi
         ? (traditionalChinese ? L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668" : L"PrtEasyServer - Windows 网络打印服务器")
         : L"PrtEasyServer - Windows Network Print Server");
-    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4.1.3" : L"版本 2.4.1.3") : L"Version 2.4.1.3");
+    ::SetWindowTextW(aboutVersionStatic_, chineseUi ? (traditionalChinese ? L"\u7248\u672c 2.4.2.0" : L"版本 2.4.2.0") : L"Version 2.4.2.0");
     ::SetWindowTextW(checkUpdateButton_, localizer_.Get(L"button_check_update").c_str());
     ::SetWindowTextW(aboutGithubLabelStatic_, L"GitHub:");
     ::SetWindowTextW(aboutGithubLink_, L"https://github.com/dddd592/PrtEasyServer");

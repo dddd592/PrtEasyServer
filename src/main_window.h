@@ -6,6 +6,13 @@
 struct UpdateCheckResult;
 struct UpdateDownloadResult;
 
+// Heap-passed from the scan-button registration thread to the UI thread so
+// the localized log line can be built where the localizer lives.
+struct ScanButtonRegResult {
+    bool ok = false;
+    std::wstring detail;
+};
+
 class MainWindow {
 public:
     MainWindow(HINSTANCE instance, bool autoStart);
@@ -23,6 +30,7 @@ private:
     static constexpr UINT kMsgUpdateCheck = WM_APP + 5;
     static constexpr UINT kMsgUpdateFound = WM_APP + 6;
     static constexpr UINT kMsgUpdateDownloaded = WM_APP + 7;
+    static constexpr UINT kMsgScanButtonRegistered = WM_APP + 8;
 
     enum ControlId {
         IdTabControl = 1001,

@@ -2,6 +2,7 @@
 #include "app_constants.h"
 #include "config.h"
 #include "localization.h"
+#include "scanner.h"
 
 #pragma comment(linker, \
     "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
@@ -25,11 +26,42 @@ bool IsProcessElevated() {
     return elevated != FALSE;
 }
 
+// Headless scan for the WIA hardware scan-button event: WIA launches this
+// EXE with "--scan-button <deviceId>" when someone presses the scanner's
+// physical scan button. The capture lands in the ScanResults directory and
+// becomes downloadable from the /scan-results web page. No UI, no single-
+// instance mutex - the main application keeps running meanwhile.
+int RunScanButtonMode(const std::wstring& args) {
+    // WIA appends the device ID of the pressed scanner as the last argument.
+    std::wstring deviceId;
+    const std::size_t lastSpace = args.find_last_of(L' ');
+    if (lastSpace != std::wstring::npos) {
+        std::wstring candidate = args.substr(lastSpace + 1);
+        if (!candidate.empty() && candidate.front() == L'{') {
+            deviceId = candidate;
+        }
+    }
+    std::wstring errorText;
+    const std::wstring saved = RunScanButtonCapture(deviceId, &errorText);
+    if (saved.empty()) {
+        // RunScanButtonCapture already logs the failure into scan_button.log;
+        // exit quietly - nobody is watching a window here.
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int showCommand) {
     const std::wstring args = commandLine ? commandLine : L"";
     const bool autoStart = args.find(L"--autostart") != std::wstring::npos;
+
+    // Hardware scan-button event handler: scan, save, exit. Must come before
+    // the elevation prompt and the single-instance guard.
+    if (args.find(L"--scan-button") != std::wstring::npos) {
+        return RunScanButtonMode(args);
+    }
 
     // Elevation prompt: installing printer drivers and creating printer ports
     // need administrator rights, so offer to relaunch elevated on startup.
